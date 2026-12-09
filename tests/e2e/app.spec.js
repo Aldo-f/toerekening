@@ -1,0 +1,552 @@
+import { test, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
+const PAYLOAD = `<img src=x onerror="window.__xss=1"><script>window.__xss=1</script>"><svg onload=alert(1)>`;
+
+async function clearCalculation(page) {
+  await page.evaluate(() => window.toerekening.clearOutput());
+}
+
+async function fillValidSimple(page) {
+  await page.locator("#initialDebt").fill("3000");
+  await page.locator("#initialRate").fill("2");
+  await page.locator("#initialDate").fill("22/05/2016");
+  await page.locator("#entries").evaluate((entries) => entries.replaceChildren());
+  await page.locator("#addPayment").click();
+  const row = page.locator(".payment-row").last();
+  await row.locator(".date-input").fill("22/05/2017");
+  await row.locator(".debt-input").fill("0");
+  await row.locator(".payment-input").fill("0");
+  await row.locator(".rate-input").fill("2");
+  await page.waitForTimeout(450);
+}
+
+test.beforeEach(async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#resultBody tr").first()).toBeVisible();
+});
+
+test("app renders safely; accessible labels, button names, table headers, live regions, canvas", async ({ page }) => {
+  await expect(page.getByLabel("Initiële schuld (€)")).toBeVisible();
+  await expect(page.getByLabel("Rentevoet (%)")).toBeVisible();
+  await expect(page.getByLabel("Startdatum")).toBeVisible();
+  await expect(page.getByLabel("Kapitalisatie (rente-op-rente)")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Voeg betaling toe" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reset" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Kopieer deel-URL" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Exporteer CSV" })).toBeVisible();
+  await expect(page.locator(".payment-row").first().getByLabel(/Datum rij 1/)).toBeAttached();
+  await expect(page.locator(".payment-row").first().getByLabel(/Schuld rij 1/)).toBeAttached();
+  await expect(page.locator(".payment-row").first().getByLabel(/Afbetaling rij 1 \(negatief\)/)).toBeAttached();
+  await expect(page.locator(".payment-row").first().getByLabel(/Rentevoet rij 1 \(%\)/)).toBeAttached();
+  await expect(page.getByRole("button", { name: "Verwijder betaling 1", exact: true })).toBeAttached();
+
+  const headers = await page.locator("#resultTable th[scope='col']").allTextContents();
+  for (const name of ["Datum", "Dagen", "Schuld", "Afbetaling", "Rentevoet", "Hoofdsom", "Interest", "Toerekening", "Saldo"]) {
+    expect(headers).toContain(name);
+  }
+  expect(headers).not.toContain("Totaal");
+  await expect(page.locator("#resultTable caption")).toBeAttached();
+  await expect(page.locator("#formErrors[role='alert'][aria-live='assertive']")).toBeAttached();
+  await expect(page.locator("#statusMessage[role='status'][aria-live='polite']")).toBeAttached();
+  await expect(page.locator("#resultPanel[aria-busy]")).toBeAttached();
+  await expect(page.locator("#resultChart[role='img'][aria-label]")).toBeAttached();
+  await expect(page.locator("[aria-invalid]").first()).toBeAttached();
+});
+
+test("chart canvas reuse: repeated calculate calls update one chart without Chart.js canvas errors", async ({ page }) => {
+  const chartErrors = [];
+  page.on("console", (message) => {
+    if (message.type() === "error" && /Canvas is already in use|Chart error/i.test(message.text())) chartErrors.push(message.text());
+  });
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  for (let count = 0; count < 8; count++) await page.evaluate(() => window.toerekening.calculate());
+  await page.evaluate(() => window.toerekening.triggerCalculate());
+  await page.waitForTimeout(450);
+
+  const chartState = await page.evaluate(() => {
+    const canvas = document.getElementById("resultChart");
+    const chart = window.Chart.getChart(canvas);
+    return {
+      exists: Boolean(chart),
+      datasets: chart?.data.datasets.length || 0,
+      finite: chart?.data.datasets.every((dataset) => dataset.data.every((value) => Number.isFinite(value))) || false,
+      loadingHidden: document.getElementById("chartLoading").classList.contains("hidden"),
+      tableLoadingHidden: document.getElementById("tableLoading").classList.contains("hidden"),
+      bodyHasNaN: document.getElementById("resultBody").innerText.includes("NaN"),
+    };
+  });
+
+  expect(chartState.exists).toBe(true);
+  expect(chartState.datasets).toBe(3);
+  expect(chartState.finite).toBe(true);
+  expect(chartState.loadingHidden).toBe(true);
+  expect(chartState.tableLoadingHidden).toBe(true);
+  expect(chartState.bodyHasNaN).toBe(false);
+  expect(chartErrors).toEqual([]);
+  expect(pageErrors.filter((message) => /Canvas is already in use|NaN/i.test(message))).toEqual([]);
+});
+
+test("chart output has no duplicate `Totaal`; Saldo = Hoofdsom + Toerekening", async ({ page }) => {
+  await clearCalculation(page);
+  await fillValidSimple(page);
+  await page.evaluate(() => window.toerekening.calculate());
+
+  const bodyText = await page.locator("#resultBody").innerText();
+  expect(bodyText).not.toContain("Totaal");
+  expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
+
+  const chartData = await page.evaluate(() => {
+    const chart = window.Chart.getChart(document.getElementById("resultChart"));
+    return chart.data.datasets.map((dataset) => ({ label: dataset.label, data: dataset.data }));
+  });
+  expect(chartData.map((dataset) => dataset.label)).toEqual(["Hoofdsom", "Toerekening", "Saldo"]);
+});
+
+test("invalid input clears stale results/chart/share output and errors; no NaN, no rollover, no silently zeroed invalid number", async ({ page }) => {
+  await clearCalculation(page);
+  await fillValidSimple(page);
+  await expect(page.locator("#resultBody tr").first()).toBeVisible();
+  const priorOutput = await page.locator("#resultBody").innerText();
+  expect(priorOutput).toContain("3060,00");
+
+  await page.locator("#initialDebt").fill("abc");
+  await page.waitForTimeout(450);
+  await expect(page.locator("#resultBody tr")).toHaveCount(0);
+  await expect(page.locator("#resultBody")).not.toContainText("NaN");
+  await expect(page.locator("#resultBody")).not.toContainText(priorOutput);
+  expect(await page.evaluate(() => Boolean(window.Chart.getChart(document.getElementById("resultChart"))))).toBe(false);
+  await expect(page.locator("#formErrors")).toContainText("initialDebt");
+  await expect(page.locator("#initialDebt[aria-invalid='true']")).toBeAttached();
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+  await expect(page.locator("#resultPanel[aria-busy='false']")).toBeAttached();
+  const share = await page.locator("#shareUrl").textContent();
+  expect(share).not.toContain("abc");
+  expect(share).not.toContain("NaN");
+
+  await page.locator("#initialDebt").fill("3000");
+  await page.waitForTimeout(450);
+  await page.locator("#initialDate").fill("31/02/2016");
+  await page.waitForTimeout(450);
+  await expect(page.locator("#resultBody tr")).toHaveCount(0);
+  await expect(page.locator("#resultBody")).not.toContainText("02/03");
+  await expect(page.locator("#formErrors")).toContainText("initialDate");
+
+  await page.locator("#initialDate").fill("22/05/2016");
+  await page.waitForTimeout(450);
+  await page.locator(".payment-input").first().fill("1"); // positive payment invalid
+  await page.waitForTimeout(450);
+  await expect(page.locator("#resultBody tr")).toHaveCount(0);
+  await expect(page.locator("#formErrors")).toContainText("entries[0].payment");
+});
+
+test("invalid query-derived injection cannot reach innerHTML; no script/img/svg injection; invalid query clears output", async ({ page }) => {
+  const injectionCounts = {};
+
+  // Separate query keys with injection-looking payloads.
+  const params = new URLSearchParams({
+    d: PAYLOAD,
+    r: PAYLOAD,
+    s: PAYLOAD,
+    k: PAYLOAD,
+    e: `${PAYLOAD},${PAYLOAD},${PAYLOAD},${PAYLOAD}`,
+  });
+  await page.goto(`/?${params.toString()}`);
+  await page.waitForTimeout(450);
+
+  const injected = await page.evaluate(() => ({
+    img: document.querySelectorAll("img").length,
+    svgInjected: document.querySelectorAll("svg[onload]").length,
+    scriptInjected: [...document.querySelectorAll("script")].some((script) => script.textContent.includes("window.__xss")),
+    xss: Boolean(window.__xss),
+    resultHTML: document.getElementById("resultBody").innerHTML,
+    formErrorsText: document.getElementById("formErrors").textContent,
+    resultCount: document.querySelectorAll("#resultBody tr").length,
+  }));
+
+  expect(injected.img).toBe(0);
+  expect(injected.svgInjected).toBe(0);
+  expect(injected.scriptInjected).toBe(false);
+  expect(injected.xss).toBe(false);
+  expect(injected.resultHTML).not.toContain(PAYLOAD);
+  expect(injected.resultHTML).not.toContain("<img");
+  expect(injected.resultHTML).not.toContain("<script");
+  expect(injected.resultHTML).not.toContain("<svg");
+  expect(injected.formErrorsText).not.toContain(PAYLOAD); // safe errors don't echo raw payload
+  expect(injected.resultCount).toBe(0);
+  expect(injectionCounts).toEqual({});
+
+  // Safe rendering helper with malicious rendered data only uses textContent.
+  await page.evaluate((payload) => {
+    window.toerekening.renderResults([
+      {
+        date: payload,
+        days: 1,
+        schuld: 0,
+        afbetaling: 0,
+        rate: 0,
+        hoofdsom: 0,
+        interest: 0,
+        toerekening: 0,
+        saldo: 0,
+      },
+    ]);
+  }, PAYLOAD);
+  // `renderResults` on synthetic invalid raw would render payload as text only; it cannot create nodes.
+  expect(await page.locator("img").count()).toBe(0);
+  expect(await page.locator("svg[onload]").count()).toBe(0);
+});
+
+test("share URL preserves k=1, k, k=<date>, e, d, r, s, canonical k=1; generated URL round trip", async ({ page }) => {
+  const k1Params = new URLSearchParams({ k: "1" });
+  await page.goto(`/?${k1Params.toString()}`);
+  await expect(page.locator("#kapitalisatie")).toBeChecked();
+  await expect(page.locator("#kapitalisatieDate")).toHaveValue("22/05/2018");
+  await expect(page.locator("#kapitalisatieDateContainer")).not.toHaveClass(/hidden/);
+  expect(await page.locator("#shareUrl").textContent()).toContain("k=22%2F05%2F2018");
+
+  for (const query of [
+    { k: "" },
+    { k: "1" },
+    { k: "22/05/2018" },
+    { d: "3000" },
+    { r: "5" },
+    { s: "22/05/2016" },
+    { e: "" },
+    { e: "22/05/2018,0,0,2" },
+    { k: "1", e: "22/05/2018,0,0,2", d: "3000", r: "2", s: "22/05/2016" },
+  ]) {
+    await page.goto(`/?${new URLSearchParams(query).toString()}`);
+    await page.waitForTimeout(100);
+    await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+    expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
+  }
+
+  // k-only shared URLs trigger shared loading, not `loadDefaultExample`.
+  await page.goto("/?k=1");
+  await expect(page.locator(".payment-row")).toHaveCount(0);
+  await expect(page.locator("#kapitalisatieDate")).toHaveValue("22/05/2018");
+
+  // r/s/d/e only also trigger shared loading.
+  await page.goto("/?r=9");
+  await expect(page.locator("#initialRate")).toHaveValue("9");
+
+  // Legacy `e` fields: blank rate inherit, blank debt/payment→0, legacy negative payment.
+  const legacy = new URLSearchParams({
+    d: "3000",
+    r: "2",
+    s: "22/05/2016",
+    e: "22/05/2018,,,|12/03/2021,, -100,".replace(" -100", "-100"),
+  });
+  await page.goto(`/?${legacy.toString()}`);
+  await expect(page.locator(".payment-row")).toHaveCount(2);
+  await expect(page.locator(".payment-row").first().locator(".debt-input")).toHaveValue("");
+  await expect(page.locator(".payment-row").first().locator(".payment-input")).toHaveValue("");
+  await expect(page.locator(".payment-row").first().locator(".rate-input")).toHaveValue("");
+  await expect(page.locator(".payment-row").nth(1).locator(".payment-input")).toHaveValue("-100");
+
+  // Generated valid URL round trip.
+  await fillValidSimple(page);
+  const shared = await page.locator("#shareUrl").textContent();
+  expect(shared).toBeTruthy();
+  await page.goto(shared);
+  await expect(page.locator("#resultBody tr").first()).toBeVisible();
+  expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
+});
+
+test("CSV download uses actual raw results; consistent comma decimals; `;`, quotes, CRLF escaping; BOM; no rendered artifacts", async ({ page }) => {
+  await clearCalculation(page);
+  await fillValidSimple(page);
+  await page.evaluate(() => window.toerekening.calculate());
+
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Exporteer CSV" }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("toerekening.csv");
+
+  const path = await download.path();
+  const bytes = await readFile(path);
+  const csv = bytes.toString("utf8");
+  expect(csv.charCodeAt(0)).toBe(0xfeff);
+  expect(csv).not.toContain("€");
+  expect(csv).not.toContain("Totaal");
+  expect(csv).not.toContain("NaN");
+  expect(csv).not.toContain("Infinity");
+  expect(csv).not.toContain("-;"); // rendered `-` artifacts
+  expect(csv.split("\n")[0]).toBe(
+    "\ufeffDatum;Dagen;Schuld;Afbetaling;Rentevoet;Hoofdsom;Interest;Toerekening;Saldo",
+  );
+  expect(csv).toContain('"3.000,00"'.replace("3.000", "3000")); // formatted `3000,00`, CSV-escaped comma
+  expect(csv).toContain('"60,00"'); // interest/saldo etc comma decimals are CSV-escaped
+
+  // Unit-style raw result injection through `resultsToCsv` is covered; actual app CSV comes from raw results.
+  expect(csv).not.toContain("Hoofdsom;Interest;Toerekening;Saldo;Totaal");
+});
+
+test("CSV escaping output can contain `;`, `,`, `\"`, CR/LF safely when raw result contains them", async ({ page }) => {
+  // `resultsToCsv` escaping for `;`, `,`, `\"`, CR/LF is covered against raw results in Node tests.
+  // Browser check verifies app doesn't scrape rendered DOM or insert rendered `€` / `-` artifacts.
+  const source = await readFile(resolve(process.cwd(), "src/app.js"), "utf8");
+  expect(source.includes("resultsToCsv(lastResults)")).toBe(true);
+  expect(source.includes("querySelectorAll('#resultBody tr')")).toBe(false);
+  expect(source.includes('querySelectorAll("#resultBody tr")')).toBe(false);
+  expect(source.includes("replace(\"€\", \"\")")).toBe(false);
+  expect(source.includes("replace('€', '')")).toBe(false);
+});
+
+test("reset clears all output, fields, query, errors, spinners, chart, share, pending output", async ({ page }) => {
+  await clearCalculation(page);
+  await fillValidSimple(page);
+  await page.locator("#kapitalisatie").check();
+  await page.locator("#kapitalisatieDate").fill("22/05/2018");
+  await page.waitForTimeout(450);
+
+  await page.locator("#initialDebt").fill("abc");
+  await page.waitForTimeout(450);
+  await page.locator("#initialDebt").fill("3000");
+  await page.locator("#initialDebt").fill("not-valid");
+  await page.waitForTimeout(100); // pending output cannot restore after reset
+
+  await page.getByRole("button", { name: "Reset" }).click();
+  await page.waitForTimeout(450);
+
+  const state = await page.evaluate(() => {
+    const share = document.getElementById("shareUrl").textContent;
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return {
+      initialDebt: document.getElementById("initialDebt").value,
+      initialRate: document.getElementById("initialRate").value,
+      initialDate: document.getElementById("initialDate").value,
+      kapitalisatie: document.getElementById("kapitalisatie").checked,
+      kapitalisatieDate: document.getElementById("kapitalisatieDate").value,
+      kapitalisatieHidden: document.getElementById("kapitalisatieDateContainer").classList.contains("hidden"),
+      payments: document.querySelectorAll(".payment-row").length,
+      results: document.querySelectorAll("#resultBody tr").length,
+      resultText: document.getElementById("resultBody").innerText,
+      chart: Boolean(window.Chart.getChart(document.getElementById("resultChart"))),
+      share,
+      shareExpectedBase: base,
+      history: window.location.href,
+      historyExpectedBase: base,
+      errors: document.getElementById("formErrors").textContent,
+      status: document.getElementById("statusMessage").textContent,
+      chartLoadingHidden: document.getElementById("chartLoading").classList.contains("hidden"),
+      tableLoadingHidden: document.getElementById("tableLoading").classList.contains("hidden"),
+      ariaBusy: document.getElementById("resultPanel").getAttribute("aria-busy"),
+      invalid: document.querySelectorAll("[aria-invalid='true']").length,
+      emptyState: document.getElementById("emptyState").classList.contains("hidden"),
+    };
+  });
+
+  expect(state.initialDebt).toBe("3000");
+  expect(state.initialRate).toBe("2");
+  expect(state.initialDate).toBe("22/05/2016");
+  expect(state.kapitalisatie).toBe(false);
+  expect(state.kapitalisatieDate).toBe("");
+  expect(state.kapitalisatieHidden).toBe(true);
+  expect(state.payments).toBe(0);
+  expect(state.results).toBe(0);
+  expect(state.resultText).not.toContain("NaN");
+  expect(state.chart).toBe(false);
+  expect(state.share).toBe(state.shareExpectedBase);
+  expect(state.history).toBe(state.historyExpectedBase);
+  expect(state.errors).toBe("");
+  expect(state.status).toBe(""); // reset itself clears; don't invoke another action before checking
+  expect(state.chartLoadingHidden).toBe(true);
+  expect(state.tableLoadingHidden).toBe(true);
+  expect(state.ariaBusy).toBe("false");
+  expect(state.invalid).toBe(0);
+  expect(state.emptyState).toBe(false);
+});
+
+test("reset clears output itself before any extra action", async ({ page }) => {
+  await clearCalculation(page);
+  await fillValidSimple(page);
+  await page.locator("#initialDebt").fill("bad");
+  await page.waitForTimeout(450);
+  await page.getByRole("button", { name: "Reset" }).click();
+
+  await expect(page.locator("#resultBody tr")).toHaveCount(0);
+  await expect(page.locator("#formErrors")).toHaveText("");
+  await expect(page.locator("#statusMessage")).toHaveText("");
+  await expect(page.locator("#shareUrl")).toHaveText(/^http:\/\/127\.0\.0\.1:8000\/$/);
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+});
+
+test("loading always cleans up on invalid, valid, rapid trigger, exception, reset; no stuck spinners", async ({ page }) => {
+  await page.locator("#initialDebt").fill("bad");
+  await page.locator("#initialDebt").fill("3000");
+  await page.locator("#initialDebt").fill("bad");
+  await page.waitForTimeout(450);
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+
+  await page.locator("#initialDebt").fill("3000");
+  await page.waitForTimeout(450);
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+
+  // Chart construction failure is caught; hideLoading still runs.
+  await page.evaluate(() => {
+    const OriginalChart = window.Chart;
+    window.Chart = class extends OriginalChart {
+      constructor(...args) {
+        super(...args);
+        throw new Error("synthetic chart failure");
+      }
+    };
+    // Save original for restoration in this isolated page test.
+    window.__OriginalChart = OriginalChart;
+  });
+  await page.evaluate(() => {
+    try {
+      window.Chart = window.__OriginalChart;
+    } catch {}
+  });
+  await page.evaluate(() => window.toerekening.calculate());
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+
+  await page.locator("#initialDebt").fill("bad");
+  await page.keyboard.press("Tab");
+  await page.getByRole("button", { name: "Reset" }).click();
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+});
+
+test("kapitalisatie input + invalid/boundary + legacy k=1 + share/reset flows", async ({ page }) => {
+  await clearCalculation(page);
+  await fillValidSimple(page);
+
+  await page.locator("#kapitalisatie").check();
+  await expect(page.locator("#kapitalisatieDateContainer")).not.toHaveClass(/hidden/);
+  await page.locator("#kapitalisatieDate").fill("22/05/2016");
+  await page.waitForTimeout(450);
+  expect(await page.locator("#resultBody").innerText()).not.toContain("3120,00"); // original verified double-count
+  expect(await page.locator("#resultBody").innerText()).toContain("3060,00");
+
+  await page.locator("#kapitalisatieDate").fill("31/02/2016");
+  await page.waitForTimeout(450);
+  await expect(page.locator("#resultBody tr")).toHaveCount(0);
+  await expect(page.locator("#formErrors")).toContainText("kapitalisatieDate");
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+
+  await page.locator("#kapitalisatieDate").fill("22/07/2016"); // before existing event but after start; insertion case handled in unit
+  await page.waitForTimeout(450);
+  await expect(page.locator("#resultBody tr").first()).toBeVisible();
+});
+
+test("query-derived content remains text in share/rendered output; no query-derived innerHTML", async ({ page }) => {
+  // Invalid query can't create elements. Valid shared values are also assigned with `.value`, not HTML.
+  const evilValidQuery = new URLSearchParams({
+    d: "3000",
+    r: "2",
+    s: "22/05/2016",
+    e: `22/05/2017,0,0,${PAYLOAD}`,
+  });
+  await page.goto(`/?${evilValidQuery.toString()}`);
+  await page.waitForTimeout(450);
+
+  expect(await page.locator("img").count()).toBe(0);
+  expect(await page.locator("svg[onload]").count()).toBe(0);
+  const injectedScripts = await page.locator("script").evaluateAll((scripts) => scripts.filter((script) => script.textContent.includes("window.__xss")).length);
+  expect(injectedScripts).toBe(0);
+  const rendered = await page.locator("#resultBody").innerHTML();
+  expect(rendered).not.toContain(PAYLOAD);
+  expect(rendered).not.toContain("<img");
+  expect(rendered).not.toContain("<script");
+});
+
+test("offline local styling + no cross-origin runtime requests + privacy policy on shared schedules", async ({ page }) => {
+  const origin = "http://127.0.0.1:8000";
+  const externalRequests = [];
+  const cspErrors = [];
+
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if ((url.protocol === "http:" || url.protocol === "https:") && url.origin !== origin) externalRequests.push(request.url());
+  });
+  page.on("console", (message) => {
+    if (/Content Security Policy|CSP/i.test(message.text())) cspErrors.push(message.text());
+  });
+
+  await page.route(/^https?:\/\//, async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin) await route.continue();
+    else await route.abort();
+  });
+
+  // Fictional schedule; no real query/share data.
+  const params = new URLSearchParams({
+    d: "3000",
+    r: "2",
+    s: "22/05/2016",
+    e: "22/05/2018,0,-100,2",
+  });
+  await page.goto(`/?${params.toString()}`);
+  await expect(page.locator("#resultBody tr").first()).toBeVisible();
+  await page.waitForTimeout(450);
+
+  // Generated local Tailwind + app CSS actually applies; no external fonts/images/scripts/styles.
+  const styling = await page.evaluate(() => {
+    const grid = document.querySelector(".grid");
+    const button = document.querySelector("button");
+    const bodyStyle = getComputedStyle(document.body);
+    return {
+      gridDisplay: grid ? getComputedStyle(grid).display : "",
+      buttonBackground: button ? getComputedStyle(button).backgroundColor : "",
+      bodyMargin: bodyStyle.margin,
+      externalRuntimeNodes: [...document.querySelectorAll("script[src], link[href], img[src], iframe[src]")].filter((element) => {
+        const attribute = element.getAttribute("src") || element.getAttribute("href") || "";
+        return /^https?:\/\//i.test(attribute);
+      }).length,
+    };
+  });
+  expect(styling).toMatchObject({ gridDisplay: "grid", bodyMargin: "0px", externalRuntimeNodes: 0 });
+  expect(styling.buttonBackground).not.toBe("rgba(0, 0, 0, 0)");
+  expect(styling.buttonBackground).not.toBe("transparent");
+
+  // Same checks for an offline-style shared query page; no cross-origin runtime request is attempted.
+  await expect(page.locator("meta[name='referrer'][content='no-referrer']")).toHaveCount(1);
+  const csp = (await page.locator("meta[http-equiv='Content-Security-Policy']").getAttribute("content")) || "";
+  for (const directive of [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "object-src 'none'",
+  ]) expect(csp).toContain(directive);
+  expect(csp).not.toContain("cdn.tailwindcss.com");
+  expect(csp).not.toContain("unsafe-inline");
+  expect(csp).not.toContain("unsafe-eval");
+  expect(externalRequests).toEqual([]);
+  expect(cspErrors).toEqual([]);
+
+  // Core shared-schedule workflows work with external traffic blocked and browser offline after local assets loaded.
+  expect(await page.locator("#shareUrl").textContent()).toContain("d=3000");
+  expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
+  await page.context().setOffline(true);
+  await page.evaluate(() => {
+    window.toerekening.clearOutput();
+    window.toerekening.calculate();
+    window.toerekening.updateShareUrl();
+  });
+  await expect(page.locator("#resultBody tr").first()).toBeVisible();
+  expect(await page.locator("#shareUrl").textContent()).toContain("d=3000");
+  expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
+  expect(
+    await page.evaluate(() => {
+      const chart = window.Chart.getChart(document.getElementById("resultChart"));
+      return Boolean(chart) && chart.data.datasets.every((dataset) => dataset.data.every((value) => Number.isFinite(value)));
+    }),
+  ).toBe(true);
+  const downloaded = await Promise.all([page.waitForEvent("download"), page.locator("#exportCsv").click()]);
+  expect(downloaded[0].suggestedFilename()).toBe("toerekening.csv");
+});

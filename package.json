@@ -1,0 +1,25 @@
+{
+  "name": "toerekening",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Toerekening van betalingen volgens art. 5.210 BW",
+  "scripts": {
+    "start": "node scripts/serve.js",
+    "build:css": "tailwindcss -i styles/tailwind-input.css -o vendor/tailwind.css",
+    "test": "npm run test:unit && npm run test:e2e",
+    "test:unit": "node --test tests/unit",
+    "test:e2e": "playwright test",
+    "test:e2e:install": "playwright install chromium",
+    "prepare:pages": "node scripts/prepare-pages.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@tailwindcss/cli": "4.3.5",
+    "chart.js": "4.4.9",
+    "tailwindcss": "4.3.5"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
