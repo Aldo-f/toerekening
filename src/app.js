@@ -1,6 +1,7 @@
 import {
   CSV_HEADERS,
   SHARE_QUERY_KEYS,
+  buildShareUrl,
   calculateSchedule,
   formatCsvNumber,
   formatEuro,
@@ -22,10 +23,6 @@ function byId(id) {
 
 function safeString(value) {
   return value === null || value === undefined ? "" : String(value);
-}
-
-function trim(value) {
-  return safeString(value).trim();
 }
 
 function clearPendingCalculate() {
@@ -259,7 +256,7 @@ function renderChart(results) {
           tooltip: {
             callbacks: {
               label(context) {
-                return `${context.dataset.label}: €${Number(context.parsed.y).toFixed(2)}`;
+                return `${context.dataset.label}: ${formatEuro(context.parsed.y)}`;
               },
             },
           },
@@ -321,6 +318,23 @@ function makeEntryInput(className, type, label, placeholder, value) {
   return input;
 }
 
+function renumberEntryRows() {
+  const rows = [...(byId("entries")?.querySelectorAll(".payment-row") || [])];
+  rows.forEach((row, index) => {
+    const rowNumber = index + 1;
+    row.dataset.originalIndex = String(index);
+    row.querySelector(".date-input")?.setAttribute("aria-label", `Datum rij ${rowNumber}`);
+    row.querySelector(".debt-input")?.setAttribute("aria-label", `Schuld rij ${rowNumber}`);
+    row.querySelector(".payment-input")?.setAttribute("aria-label", `Afbetaling rij ${rowNumber} (negatief)`);
+    row.querySelector(".rate-input")?.setAttribute("aria-label", `Rentevoet rij ${rowNumber} (%)`);
+    const removeButton = row.querySelector("button");
+    if (removeButton) {
+      removeButton.setAttribute("aria-label", `Verwijder betaling ${rowNumber}`);
+      removeButton.title = `Verwijder betaling ${rowNumber}`;
+    }
+  });
+}
+
 function addEntry(date = "", debt = "", payment = "", rate = "") {
   const entries = byId("entries");
   if (!entries) return null;
@@ -350,23 +364,17 @@ function addEntry(date = "", debt = "", payment = "", rate = "") {
 
   row.append(dateInput, debtInput, paymentInput, rateInput, removeButton);
 
-  const setOriginalIndex = () => {
-    const rows = [...entries.querySelectorAll(".payment-row")];
-    const currentIndex = rows.indexOf(row);
-    row.dataset.originalIndex = String(currentIndex >= 0 ? currentIndex : rowNumber - 1);
-  };
-  setOriginalIndex();
-
   for (const input of [dateInput, debtInput, paymentInput, rateInput]) {
     input.addEventListener("input", triggerCalculate);
   }
   removeButton.addEventListener("click", () => {
     row.remove();
+    renumberEntryRows();
     triggerCalculate();
   });
 
   entries.append(row);
-  setOriginalIndex();
+  renumberEntryRows();
   return row;
 }
 
@@ -462,40 +470,8 @@ function toggleKapitalisatieDate() {
   triggerCalculate();
 }
 
-function shareNumber(value) {
-  return trim(value);
-}
-
-function shareEntriesForUrl(entries) {
-  return (entries || [])
-    .map((entry) => ({
-      date: trim(entry.date),
-      debt: shareNumber(entry.debt),
-      payment: shareNumber(entry.payment),
-      rate: shareNumber(entry.rate),
-    }))
-    .filter((entry) => entry.date || entry.debt || entry.payment || entry.rate)
-    .map((entry) => `${entry.date},${entry.debt},${entry.payment},${entry.rate}`)
-    .join("|");
-}
-
 function updateShareUrl() {
-  const raw = readForm();
-  const params = new URLSearchParams();
-  params.set("d", shareNumber(raw.initialDebt));
-  params.set("r", shareNumber(raw.initialRate));
-  params.set("s", trim(raw.initialDate));
-
-  if (raw.kapitalisatie) params.set("k", trim(byId("kapitalisatieDate")?.value || ""));
-  const entriesStr = shareEntriesForUrl(raw.entries);
-  if (entriesStr) params.set("e", entriesStr);
-
-  const base = baseShareUrl();
-  const shareUrl = new URL(base);
-  shareUrl.search = params.toString();
-  shareUrl.hash = "";
-
-  const renderedUrl = shareUrl.toString();
+  const renderedUrl = buildShareUrl(readForm(), baseShareUrl());
   renderShareUrl(renderedUrl);
   replaceHistoryUrl(renderedUrl);
   return renderedUrl;
@@ -517,25 +493,25 @@ function loadFromUrl(params = new URLSearchParams(window.location.search)) {
   if (params.has("e")) {
     const entries = byId("entries");
     entries.replaceChildren();
-    const entriesStr = params.get("e") || "";
-    if (entriesStr.trim() !== "") {
-      for (const piece of entriesStr.split("|")) {
-        if (piece.trim() === "") continue;
-        const [date, debt, payment, rate] = piece.split(",");
-        addEntry(date || "", debt || "", payment || "", rate || "");
-      }
+    for (const entry of parseShareEntries(params.get("e") || "")) {
+      addEntry(entry.date, entry.debt, entry.payment, entry.rate);
     }
   }
 
   calculate();
 }
 
-function copyUrl() {
+async function copyUrl() {
   const url = byId("shareUrl")?.textContent || baseShareUrl();
-  return navigator.clipboard
-    .writeText(url)
-    .then(() => setStatus("URL gekopieerd naar klembord!"))
-    .catch(() => setStatus("URL kon niet worden gekopieerd."));
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+    await navigator.clipboard.writeText(url);
+    setStatus("URL gekopieerd naar klembord!");
+    return true;
+  } catch {
+    setStatus("URL kon niet worden gekopieerd.");
+    return false;
+  }
 }
 
 function exportCsv() {

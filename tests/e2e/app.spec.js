@@ -8,6 +8,16 @@ async function clearCalculation(page) {
   await page.evaluate(() => window.toerekening.clearOutput());
 }
 
+async function waitForCalculation(page) {
+  await expect(page.locator("#statusMessage")).toContainText("Berekening bijgewerkt");
+  await expect(page.locator("#resultPanel")).toHaveAttribute("aria-busy", "false");
+}
+
+async function waitForInvalidCalculation(page) {
+  await expect(page.locator("#statusMessage")).toContainText("Berekening ongeldig");
+  await expect(page.locator("#resultPanel")).toHaveAttribute("aria-busy", "false");
+}
+
 async function fillValidSimple(page) {
   await page.locator("#initialDebt").fill("3000");
   await page.locator("#initialRate").fill("2");
@@ -19,7 +29,7 @@ async function fillValidSimple(page) {
   await row.locator(".debt-input").fill("0");
   await row.locator(".payment-input").fill("0");
   await row.locator(".rate-input").fill("2");
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
 }
 
 test.beforeEach(async ({ page }) => {
@@ -55,6 +65,37 @@ test("app renders safely; accessible labels, button names, table headers, live r
   await expect(page.locator("[aria-invalid]").first()).toBeAttached();
 });
 
+test("payment row accessible names stay unique after removals and additions", async ({ page }) => {
+  await page.locator("#entries").evaluate((entries) => entries.replaceChildren());
+  await page.getByRole("button", { name: "Voeg betaling toe" }).click();
+  await page.getByRole("button", { name: "Voeg betaling toe" }).click();
+  await page.locator(".payment-row").first().getByRole("button", { name: "Verwijder betaling 1", exact: true }).click();
+  await page.getByRole("button", { name: "Voeg betaling toe" }).click();
+
+  await expect(page.locator(".payment-row")).toHaveCount(2);
+  const labels = await page
+    .locator(".payment-row")
+    .evaluateAll((rows) => rows.flatMap((row) => [...row.querySelectorAll("input")].map((input) => input.getAttribute("aria-label"))));
+  expect(new Set(labels).size).toBe(labels.length);
+
+  await expect(page.locator(".payment-row").nth(0).getByLabel(/Datum rij 1/)).toBeAttached();
+  await expect(page.locator(".payment-row").nth(0).getByRole("button", { name: "Verwijder betaling 1", exact: true })).toBeAttached();
+  await expect(page.locator(".payment-row").nth(1).getByLabel(/Datum rij 2/)).toBeAttached();
+  await expect(page.locator(".payment-row").nth(1).getByRole("button", { name: "Verwijder betaling 2", exact: true })).toBeAttached();
+});
+
+test("copy button reports failure when the Clipboard API is unavailable instead of throwing", async ({ page }) => {
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  });
+  await page.getByRole("button", { name: "Kopieer deel-URL" }).click();
+  await expect(page.locator("#statusMessage")).toHaveText("URL kon niet worden gekopieerd.");
+  expect(pageErrors).toEqual([]);
+});
+
 test("chart canvas reuse: repeated calculate calls update one chart without Chart.js canvas errors", async ({ page }) => {
   const chartErrors = [];
   page.on("console", (message) => {
@@ -65,7 +106,7 @@ test("chart canvas reuse: repeated calculate calls update one chart without Char
 
   for (let count = 0; count < 8; count++) await page.evaluate(() => window.toerekening.calculate());
   await page.evaluate(() => window.toerekening.triggerCalculate());
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
 
   const chartState = await page.evaluate(() => {
     const canvas = document.getElementById("resultChart");
@@ -114,7 +155,7 @@ test("invalid input clears stale results/chart/share output and errors; no NaN, 
   expect(priorOutput).toContain("3060,00");
 
   await page.locator("#initialDebt").fill("abc");
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await expect(page.locator("#resultBody tr")).toHaveCount(0);
   await expect(page.locator("#resultBody")).not.toContainText("NaN");
   await expect(page.locator("#resultBody")).not.toContainText(priorOutput);
@@ -129,17 +170,17 @@ test("invalid input clears stale results/chart/share output and errors; no NaN, 
   expect(share).not.toContain("NaN");
 
   await page.locator("#initialDebt").fill("3000");
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
   await page.locator("#initialDate").fill("31/02/2016");
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await expect(page.locator("#resultBody tr")).toHaveCount(0);
   await expect(page.locator("#resultBody")).not.toContainText("02/03");
   await expect(page.locator("#formErrors")).toContainText("initialDate");
 
   await page.locator("#initialDate").fill("22/05/2016");
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
   await page.locator(".payment-input").first().fill("1"); // positive payment invalid
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await expect(page.locator("#resultBody tr")).toHaveCount(0);
   await expect(page.locator("#formErrors")).toContainText("entries[0].payment");
 });
@@ -156,7 +197,7 @@ test("invalid query-derived injection cannot reach innerHTML; no script/img/svg 
     e: `${PAYLOAD},${PAYLOAD},${PAYLOAD},${PAYLOAD}`,
   });
   await page.goto(`/?${params.toString()}`);
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
 
   const injected = await page.evaluate(() => ({
     img: document.querySelectorAll("img").length,
@@ -221,7 +262,6 @@ test("share URL preserves k=1, k, k=<date>, e, d, r, s, canonical k=1; generated
     { k: "1", e: "22/05/2018,0,0,2", d: "3000", r: "2", s: "22/05/2016" },
   ]) {
     await page.goto(`/?${new URLSearchParams(query).toString()}`);
-    await page.waitForTimeout(100);
     await expect(page.locator("#chartLoading.hidden")).toBeAttached();
     expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
   }
@@ -249,12 +289,16 @@ test("share URL preserves k=1, k, k=<date>, e, d, r, s, canonical k=1; generated
   await expect(page.locator(".payment-row").first().locator(".rate-input")).toHaveValue("");
   await expect(page.locator(".payment-row").nth(1).locator(".payment-input")).toHaveValue("-100");
 
-  // Generated valid URL round trip.
+  // Generated valid URL round trip; comma decimals are canonicalized to dot decimals in `e`.
   await fillValidSimple(page);
+  await page.locator(".debt-input").first().fill("100,50");
+  await waitForCalculation(page);
   const shared = await page.locator("#shareUrl").textContent();
   expect(shared).toBeTruthy();
+  expect(shared).toContain("100.5");
   await page.goto(shared);
   await expect(page.locator("#resultBody tr").first()).toBeVisible();
+  await expect(page.locator(".debt-input").first()).toHaveValue("100.5");
   expect(await page.locator("#resultBody").innerText()).not.toContain("NaN");
 });
 
@@ -303,16 +347,15 @@ test("reset clears all output, fields, query, errors, spinners, chart, share, pe
   await fillValidSimple(page);
   await page.locator("#kapitalisatie").check();
   await page.locator("#kapitalisatieDate").fill("22/05/2018");
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
 
   await page.locator("#initialDebt").fill("abc");
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await page.locator("#initialDebt").fill("3000");
   await page.locator("#initialDebt").fill("not-valid");
-  await page.waitForTimeout(100); // pending output cannot restore after reset
-
+  // Pending output cannot restore after reset: reset is clicked while the debounce is still pending.
   await page.getByRole("button", { name: "Reset" }).click();
-  await page.waitForTimeout(450);
+  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
 
   const state = await page.evaluate(() => {
     const share = document.getElementById("shareUrl").textContent;
@@ -367,7 +410,7 @@ test("reset clears output itself before any extra action", async ({ page }) => {
   await clearCalculation(page);
   await fillValidSimple(page);
   await page.locator("#initialDebt").fill("bad");
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await page.getByRole("button", { name: "Reset" }).click();
 
   await expect(page.locator("#resultBody tr")).toHaveCount(0);
@@ -382,35 +425,41 @@ test("loading always cleans up on invalid, valid, rapid trigger, exception, rese
   await page.locator("#initialDebt").fill("bad");
   await page.locator("#initialDebt").fill("3000");
   await page.locator("#initialDebt").fill("bad");
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await expect(page.locator("#chartLoading.hidden")).toBeAttached();
   await expect(page.locator("#tableLoading.hidden")).toBeAttached();
 
   await page.locator("#initialDebt").fill("3000");
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
   await expect(page.locator("#chartLoading.hidden")).toBeAttached();
   await expect(page.locator("#tableLoading.hidden")).toBeAttached();
 
-  // Chart construction failure is caught; hideLoading still runs.
+  // Chart construction failure is caught; table stays, loading still hides.
   await page.evaluate(() => {
     const OriginalChart = window.Chart;
+    window.__OriginalChart = OriginalChart;
     window.Chart = class extends OriginalChart {
       constructor(...args) {
         super(...args);
         throw new Error("synthetic chart failure");
       }
     };
-    // Save original for restoration in this isolated page test.
-    window.__OriginalChart = OriginalChart;
   });
-  await page.evaluate(() => {
-    try {
-      window.Chart = window.__OriginalChart;
-    } catch {}
-  });
-  await page.evaluate(() => window.toerekening.calculate());
-  await expect(page.locator("#chartLoading.hidden")).toBeAttached();
-  await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+  try {
+    await page.evaluate(() => window.toerekening.calculate());
+    await expect(page.locator("#chartLoading.hidden")).toBeAttached();
+    await expect(page.locator("#tableLoading.hidden")).toBeAttached();
+    await expect(page.locator("#formErrors")).toContainText("Grafiek kon niet worden weergegeven");
+    await expect(page.locator("#statusMessage")).toContainText("Grafiek niet weergegeven");
+    await expect(page.locator("#resultBody tr").first()).toBeVisible();
+  } finally {
+    await page.evaluate(() => {
+      if (window.__OriginalChart) {
+        window.Chart = window.__OriginalChart;
+        delete window.__OriginalChart;
+      }
+    });
+  }
 
   await page.locator("#initialDebt").fill("bad");
   await page.keyboard.press("Tab");
@@ -426,18 +475,18 @@ test("kapitalisatie input + invalid/boundary + legacy k=1 + share/reset flows", 
   await page.locator("#kapitalisatie").check();
   await expect(page.locator("#kapitalisatieDateContainer")).not.toHaveClass(/hidden/);
   await page.locator("#kapitalisatieDate").fill("22/05/2016");
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
   expect(await page.locator("#resultBody").innerText()).not.toContain("3120,00"); // original verified double-count
   expect(await page.locator("#resultBody").innerText()).toContain("3060,00");
 
   await page.locator("#kapitalisatieDate").fill("31/02/2016");
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
   await expect(page.locator("#resultBody tr")).toHaveCount(0);
   await expect(page.locator("#formErrors")).toContainText("kapitalisatieDate");
   await expect(page.locator("#chartLoading.hidden")).toBeAttached();
 
   await page.locator("#kapitalisatieDate").fill("22/07/2016"); // before existing event but after start; insertion case handled in unit
-  await page.waitForTimeout(450);
+  await waitForCalculation(page);
   await expect(page.locator("#resultBody tr").first()).toBeVisible();
 });
 
@@ -450,7 +499,7 @@ test("query-derived content remains text in share/rendered output; no query-deri
     e: `22/05/2017,0,0,${PAYLOAD}`,
   });
   await page.goto(`/?${evilValidQuery.toString()}`);
-  await page.waitForTimeout(450);
+  await waitForInvalidCalculation(page);
 
   expect(await page.locator("img").count()).toBe(0);
   expect(await page.locator("svg[onload]").count()).toBe(0);
@@ -490,7 +539,6 @@ test("offline local styling + no cross-origin runtime requests + privacy policy 
   });
   await page.goto(`/?${params.toString()}`);
   await expect(page.locator("#resultBody tr").first()).toBeVisible();
-  await page.waitForTimeout(450);
 
   // Generated local Tailwind + app CSS actually applies; no external fonts/images/scripts/styles.
   const styling = await page.evaluate(() => {

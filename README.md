@@ -69,7 +69,7 @@ Unless legal/financial requirements say otherwise, this app implements:
 
 ## Requirements
 
-- **Node.js 18 or newer** and npm.
+- **Node.js 20 or newer** and npm.
 - Browser with JavaScript. Chart.js `4.4.9` is checked in at `vendor/chart.umd.js`.
 - Playwright + Chromium only for browser tests.
 - No bundler, transpiler, package CDN, or build step is required for the app itself.
@@ -84,7 +84,7 @@ npm install
 npm start
 ```
 
-Open `http://127.0.0.1:8000`. `npm start` runs `scripts/serve.js`. Set `PORT`, `HOST`, or `PORT=8000`, as supported by the server, if needed. The server serves this repository locally; production Pages serves the prepared `_site` artifact.
+Open `http://127.0.0.1:8000`. `npm start` runs `scripts/serve.js`. Set `PORT` or `HOST` if needed. The server exposes only the runtime assets (`index.html`, `src/`, `vendor/`), never repository internals such as `.git`, tests, or package files; production Pages serves the prepared `_site` artifact.
 
 Because `src/app.js` is an ES module, use the local HTTP server rather than relying on `file://`. No `npx serve`, `npx http-server`, or other uninstalled server command is required.
 
@@ -104,7 +104,7 @@ npm run test:unit        # Node test runner
 npm run test:e2e         # Playwright + Chromium
 ```
 
-There is **no separate lint or build command**. There is a no-build artifact-preparation command:
+There is **no required app build step and no lint command**. Stylesheet generation is optional: `npm run build:css` regenerates the checked-in `vendor/tailwind.css` with pinned Tailwind when `styles/tailwind-input.css`, `index.html`, or `src/app.js` change. The app and Pages artifact run from the checked-in CSS. There is also a no-build artifact-preparation command:
 
 ```sh
 npm run prepare:pages
@@ -125,7 +125,7 @@ This creates `_site/`, which contains every local runtime asset. It does not req
 - **verified DaproWeb fixtures:** `3000`, `2%`, `365`; payments `-50`, `-60`, `-70`, `-70 + following event`; `-50 + extra schuld + payment`; leap custom-rate; simple/payment/excess output; verified rounding outputs;
 - **kapitalisatie:** original verified double-counting reproduction removed; corrected two-period compounding; no `hoofdsom += interest`; no `saldo + interest`; `saldo` identity; event date, mid-period insertion, before/after, start, no duplicate insertion; checked + blank; `k=1`; invalid; payments/accumulated-interest separation under documented model;
 - share URL `k`, `k=1`, `k=`, `k=<dd/mm/yyyy>`, `k=1`→`22/05/2018`, `d`, `r`, `s`, `e`; `e=date,debt,payment,rate|...`; negative payments; blank `debt`,`payment`,`rate`; blank rows; canonicalization; `URLSearchParams`; safe output;
-- CSV headers, raw result source, BOM, `;`, comma-decimal + two decimals, `nl-BE`-style number formatting contract, quoting `;`, `,`, `"`, CR/LF, Unicode, leading/trailing spaces, doubled `"`, no `€`, no rendered `-`, no `NaN`, no `Infinity`, no `Totaal`, no stale output;
+- CSV headers, raw result source, BOM, `;`, comma-decimal + two decimals, `nl-BE`-style number formatting contract, quoting `;`, `,`, `"`, CR/LF, Unicode, leading/trailing spaces, doubled `"`, no `€`/`formatEuro` artifacts (valid negative payments keep `-`), no `NaN`, no `Infinity`, no `Totaal`, no stale output;
 - no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`; `textContent`, `createElement`, `.value`, `replaceChildren`.
 
 **Browser (Playwright/Chromium):**
@@ -135,7 +135,7 @@ This creates `_site/`, which contains every local runtime asset. It does not req
 - invalid input: stale result/chart/share output cleared; `NaN`, `Infinity`, `-Infinity`, invalid number, positive payment, invalid `31/02`, invalid kapitalisatie, out-of-order, stale output removed; no rolled-over output; no silently `0`; no `NaN`; hidden spinners; `aria-busy=false`;
 - invalid query injection + `e`/`d`/`r`/`s`/`k`/`k=1`: no query-derived `innerHTML`, no injected `img`, `svg`, `script`, event handler, markup; no payload echo; `.value`, `.textContent`, `createElement`, `replaceChildren`;
 - share keys `k`, `k=1`, `k=`, `k=<dd/mm/yyyy>`, `k=1`, `k=1`, `e`, `d`, `r`, `s`, combinations; k-only/r-only/s-only/d-only/e-only trigger shared loading; legacy `e`; blank `e`; blank `debt`,`payment`,`rate`; blank rate inherit; explicit `0`; legacy negative payments; `k=1`→`22/05/2018`; canonical generated URL round trip; no default-example fallback on supported query;
-- **CSV actual downloaded `toerekening.csv`:** BOM, exact header, `;`, comma-decimal + two-decimal output, CSV escaping contract, raw result output, no `€`, no `-`, no `Totaal`, no `NaN`, no `Infinity`, no DOM scraping, object URL revocation; pure CSV `;`, `,`, `"`, CR/LF, Unicode, quoting, escaping tests;
+- **CSV actual downloaded `toerekening.csv`:** BOM, exact header, `;`, comma-decimal + two-decimal output, CSV escaping contract, raw result output, no `€`/`formatEuro` artifacts (valid negative payments keep `-`), no `Totaal`, no `NaN`, no `Infinity`, no DOM scraping, object URL revocation; pure CSV `;`, `,`, `"`, CR/LF, Unicode, quoting, escaping tests;
 - **reset:** fields restored; entries removed; output rows/chart/share/query/errors/status/invalid marks/spinners/`aria-busy` cleared; `lastResults` no stale; kapitalisatie off + blank + hidden; pending debounce cancelled; pending output can't restore; share/history reset to base without `k`, `k=1`, `e`, `d`, `r`, `s`; empty state; reset itself clears all output;
 - loading cleanup on valid, invalid, rapid replacement, chart error, exception, reset; `showLoading`, `hideLoading`, `calculate`, `triggerCalculate`, early return; `isCalculating`; pending timer;
 - kapitalisatie checkbox + date + invalid + boundary + original verified reproduction + `k=1` + share/reset flows;
@@ -338,7 +338,7 @@ Example:
 e=22/05/2018,,,|12/03/2021,,-100,10|18/03/2021,,-100,
 ```
 
-`|` separates events, `,` separates fields. Commas/pipes are not allowed inside field content in this legacy `e` format. `URLSearchParams` percent-encodes the URL itself. Blank completely empty pieces are skipped. `shareEntries` omits completely blank rows. Legacy negative payments read correctly. Blank per-row `debt`,`payment`,`rate`, and `rate` pieces remain readable according contract. Blank per-row rate inherits; blank per-row `debt`,`payment`→`0`. Original `k=1`,`k`,`e`,`d`,`r`,`s` shared URLs are not rewritten into query-derived HTML.
+`|` separates events, `,` separates fields. Commas/pipes are not allowed inside serialized field content in this legacy `e` format. Dutch comma-decimal input is accepted and canonicalized to dot decimals when a URL is generated (for example `100,50`→`100.5`), so the `,` delimiter stays unambiguous; legacy dot decimals are also read. `URLSearchParams` percent-encodes the URL itself. Blank completely empty pieces are skipped. `shareEntries` omits completely blank rows. Legacy negative payments read correctly. Blank per-row `debt`,`payment`,`rate`, and `rate` pieces remain readable according contract. Blank per-row rate inherits; blank per-row `debt`,`payment`→`0`. Original `k=1`,`k`,`e`,`d`,`r`,`s` shared URLs are not rewritten into query-derived HTML.
 
 ### Reset
 
@@ -376,7 +376,7 @@ No backend, encryption, analytics policy, or share-semantic change is invented h
 Button **CSV** (`exportCsv`; `exportExcel` compatibility alias) downloads **`toerekening.csv`**.
 
 - Generated from raw `lastResults`, **not scraped rendered DOM**.
-- No rendered `€`, `-`, `formatEuro`, `Totaal`, `Saldo + Interest`, `NaN`, `Infinity`, or `undefined`.
+- No rendered `€` or `formatEuro` currency artifacts, `Totaal`, `Saldo + Interest`, `NaN`, `Infinity`, or `undefined`; valid negative payments keep their `-` sign.
 - Invalid/stale/empty schedules export nothing and leave no stale result.
 - Exactly:
 
@@ -413,14 +413,16 @@ formatCsvNumber(value, fractionDigits = 2);
 
 ### Invalid-input guarantees
 
-On invalid input, invalid shared URL, invalid calculation, rendering/chart/share error, or exception:
+On invalid input, an invalid shared URL, an invalid calculation, or an exception:
 
 - no `NaN`, `Infinity`, `-Infinity`, `undefined`, `null`, `Invalid Date`, rolled-over date, silently zeroed invalid number, partial result, stale result, stale chart, or stale share output;
 - `lastResults=[]`; result rows removed; chart destroyed + canvas cleared; empty state; safe error; output not left from prior valid schedule;
 - raw invalid user input can remain in form for correction, but isn't rendered as markup or echoed in error payload;
 - blank complete rows aren't accidentally converted into invalid payments; blank per-row `debt`,`payment`→`0`, blank `rate`→inherit; invalid non-blank rejected;
-- no invalid number is replaced silently with `0`; no invalid date is rolled over;
+- no invalid number is replaced silently with `0`; no invalid date is rolled over; finite inputs that overflow to non-finite results are rejected with the invalid-calculation error;
 - `renderErrors` + `clearOutput` + `clearShareUrlToBase` + `hideLoading`.
+
+**Chart-error exception:** a chart-construction failure (or unavailable `Chart` global) does not invalidate the schedule. `renderChart` returns `false`, shows a safe chart error, clears/withholds the chart, and keeps the rendered table and `lastResults` available; loading still hides and the status says the table was updated without a chart.
 
 ### Loading
 
@@ -587,7 +589,7 @@ Verified without changing repo, using scratch outside repo + fictional data:
 - **Valid-schedule matching** with kapitalisatie off; kapitalisatie has no verified matching DaproWeb output in tested interface.
 - **No legal-rate auto table**, wettelijke rentevoeten, taxes, costs, inflation, foreign currencies, negative-rate legal review beyond finite parsing, payment categories, fees, attorney costs, penalties, VAT, schedules with interest-on-interest nuances beyond implemented model.
 - **Rate convention** custom percent per annum; 365-day custom-rate year; actual `366` leap-day; per-period cent rounding; no change to rounding without authoritative vectors. Legal-rate `366` denominator mode not implemented.
-- **Chronology** strictly increasing, no duplicate same-day events in user schedule; no silently reordering; original shared URLs containing out-of-order events will be rejected. No first-event `afbetaling` extension in this repo.
+- **Chronology** strictly increasing after `initialDate`; same-day events after `initialDate` are rejected; multiple payments/events on `initialDate` itself are accepted as an original-repo extension; no silent reordering; original shared URLs containing out-of-order or duplicate later dates will be rejected.
 - **Blank rate** inherit; explicit `0`; blank `debt`,`payment`→`0`; blank complete rows skipped; invalid non-blank rejected; no silent `0`. Negative `schuld` rejected; positive `afbetaling` rejected; overpayment/credit behavior follows verified `saldo`, but legal overpayment treatment isn't separately confirmed.
 - **Amount/rate precision** accepts finite numeric values; no comma+period mixed decimal; output `saldo`,`hoofdsom`,`toerekening`,`interest` rounded cents; CSV output two-decimal comma formatting; raw `lastResults` available in browser session.
 - **Payment rendering** matching verified DaproWeb signed `toerekening` / `hoofdsom`; original verified clamping differs but `saldo` matches tested schedules. No silent alternative normalization.
@@ -595,5 +597,5 @@ Verified without changing repo, using scratch outside repo + fictional data:
 - **Shared URL data exposure**; no query-derived HTML injection protection doesn't equal data privacy; privacy hardening does not encrypt/anonymize full-schedule share URLs; no real personal/financial data in tests/docs.
 - **Dates** strict `dd/mm/yyyy`, year `1000..9999`, actual calendar days; no rolled-over dates; no time-of-day; no timezone interest convention; calendar-day arithmetic timezone-safe.
 - **Rendering** output generated safely; invalid output cleared; no `NaN`; no query-derived `innerHTML`; no claims of legal sanitization beyond rendering safety.
-- **Tests** no external test claims beyond checks actually run. No kapitalisatie legal test; no legal-rate external test; no full GitHub Pages live deployment in local verification unless separately reported. No lint/typecheck/build (none created).
+- **Tests** no external test claims beyond checks actually run. No kapitalisatie legal test; no legal-rate external test; no full GitHub Pages live deployment in local verification unless separately reported. No lint/typecheck command; no required app build (only optional stylesheet generation).
 - **DaproWeb** external verification uses matching schedules + shipped source at verification time; checked-in fixtures protect regression. External site changes don't alter app until re-verified. No network call by app to DaproWeb at runtime.

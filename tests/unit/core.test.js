@@ -425,6 +425,37 @@ test("kapitalisatie checked + blank no-op; invalid non-blank rejected; share k=1
   assert.equal(kapitalisatieDateFromQuery(""), "");
 });
 
+test("checked kapitalisatie with a blank date is a true no-op and uses the DaproWeb payment algorithm", () => {
+  const entries = [event("22/05/2017", { payment: "-500", rate: "2" })];
+  const blankDate = schedule(entries, { kapitalisatie: true, kapitalisatieDate: "" });
+  const plain = schedule(entries);
+
+  assert.equal(blankDate.ok, true);
+  assert.deepEqual(blankDate.results, plain.results);
+  assert.equal(blankDate.results.at(-1).hoofdsom, 3000);
+  assert.equal(blankDate.results.at(-1).toerekening, -440);
+  assert.equal(blankDate.results.at(-1).saldo, 2560);
+});
+
+test("finite inputs that overflow the calculation return the invalid-calculation error instead of zeroed results", () => {
+  const overflowEntry = event("22/05/2017", { payment: "-100", rate: "1e308" });
+  for (const kapitalisatie of [false, true]) {
+    const outcome = calculateSchedule({
+      initialDebt: "1e308",
+      initialRate: "1e308",
+      initialDate: "22/05/2016",
+      kapitalisatie,
+      kapitalisatieDate: kapitalisatie ? "22/05/2017" : "",
+      entries: [overflowEntry],
+    });
+    assert.equal(outcome.ok, false, `kapitalisatie=${kapitalisatie}`);
+    assert.deepEqual(outcome.results, []);
+    assert.equal(outcome.errors.length, 1);
+    assert.equal(outcome.errors[0].field, "calculation");
+    assert.match(outcome.errors[0].message, /Ongeldige berekening/);
+  }
+});
+
 // ---------- Share URL ----------
 
 test("share URL preserves d, r, s, e, k; negative payments; blank pieces; canonical k=1 reading", () => {
@@ -453,7 +484,43 @@ test("share URL preserves d, r, s, e, k; negative payments; blank pieces; canoni
   assert.equal(parsed.searchParams.get("s"), "22/05/2016");
   assert.equal(parsed.searchParams.get("k"), "22/05/2018");
   assert.equal(parsed.searchParams.get("e"), shareEntries(legacy));
-  assert.equal(parsed.searchParams.has("k=1"), false);
+  assert.deepEqual(parsed.searchParams.getAll("k"), ["22/05/2018"]);
+});
+
+test("share URL canonicalizes comma-decimal input so `e` field delimiters are unambiguous", () => {
+  const entries = [
+    { date: "22/05/2018", debt: "100,50", payment: "-10,25", rate: "2,50" },
+  ];
+  assert.equal(shareEntries(entries), "22/05/2018,100.5,-10.25,2.5");
+
+  const url = buildShareUrl(
+    {
+      initialDebt: "3000,50",
+      initialRate: "2,5",
+      initialDate: "22/05/2016",
+      entries,
+    },
+    "https://example.test/toerekening",
+  );
+  const parsed = new URL(url);
+  assert.equal(parsed.searchParams.get("d"), "3000.5");
+  assert.equal(parsed.searchParams.get("r"), "2.5");
+  assert.equal(parsed.searchParams.get("e"), "22/05/2018,100.5,-10.25,2.5");
+
+  const roundTripped = parseShareEntries(parsed.searchParams.get("e"));
+  assert.deepEqual(
+    roundTripped.map(({ date, debt, payment, rate }) => ({ date, debt, payment, rate })),
+    [{ date: "22/05/2018", debt: "100.5", payment: "-10.25", rate: "2.5" }],
+  );
+  const outcome = calculateSchedule({
+    initialDebt: parsed.searchParams.get("d"),
+    initialRate: parsed.searchParams.get("r"),
+    initialDate: parsed.searchParams.get("s"),
+    entries: roundTripped,
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.results.at(-1).schuld, 100.5);
+  assert.equal(outcome.results.at(-1).afbetaling, -10.25);
 });
 
 test("share `e` format uses date,debt,payment,rate separated by comma and pipe; blank completely empty rows omitted", () => {

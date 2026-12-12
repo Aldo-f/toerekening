@@ -333,9 +333,11 @@ export function validateCalculationInput(raw) {
 }
 
 function outputRow(event, fields) {
-  const hoofdsom = round2(fields.hoofdsom) ?? 0;
-  const toerekening = round2(fields.toerekening) ?? 0;
-  const saldo = round2(fields.saldo) ?? 0;
+  // Keep non-finite rounding results as `null` so calculateSchedule's finite
+  // filter reports an invalid calculation instead of masking overflow as zero.
+  const hoofdsom = round2(fields.hoofdsom);
+  const toerekening = round2(fields.toerekening);
+  const saldo = round2(fields.saldo);
   return {
     date: event.date || formatDayNumber(event.dayNumber),
     days: Number.isFinite(fields.days) ? fields.days : event.days || 0,
@@ -343,7 +345,7 @@ function outputRow(event, fields) {
     afbetaling: Number.isFinite(event.payment) ? event.payment : 0,
     rate: Number.isFinite(event.rate) ? event.rate : 0,
     hoofdsom,
-    interest: round2(fields.interest) ?? 0,
+    interest: round2(fields.interest),
     toerekening,
     saldo,
     // Original share/render naming aliases; output contract has no `totaal`.
@@ -479,6 +481,15 @@ function calculateKapitalisatie(value) {
   events = resolveRates(events, value.initialRate);
 
   const results = [];
+  let overflow = false;
+  const safeRound = (raw, fallback) => {
+    const rounded = round2(raw);
+    if (rounded === null) {
+      overflow = true;
+      return fallback;
+    }
+    return rounded;
+  };
   let principal = round2(value.initialDebt) ?? 0;
   let simpleInterest = 0;
   let compoundInterest = 0;
@@ -503,10 +514,10 @@ function calculateKapitalisatie(value) {
     const interestBase = compoundingThisPeriod && compoundInterest > 0 ? principal + compoundInterest : principal;
     // Recommended corrected model under documented assumptions. Keep kapitalisatie
     // accrual separate from verified DaproWeb matching; legal semantics need confirmation.
-    const interest = calcInterest(interestBase, event.rate, days) ?? 0;
+    const interest = safeRound(calcInterest(interestBase, event.rate, days), 0);
 
-    if (compoundingThisPeriod) compoundInterest = round2(compoundInterest + interest) ?? compoundInterest;
-    else simpleInterest = round2(simpleInterest + interest) ?? simpleInterest;
+    if (compoundingThisPeriod) compoundInterest = safeRound(compoundInterest + interest, compoundInterest);
+    else simpleInterest = safeRound(simpleInterest + interest, simpleInterest);
 
     // Minimal corrected accrual: when kapitalisatie applies and accumulated interest is positive,
     // interest was accrued on principal + accumulated interest; output remains hoofdsom + toerekening.
@@ -514,20 +525,20 @@ function calculateKapitalisatie(value) {
     let remaining = paymentAbs;
     if (remaining > 0) {
       const fromSimple = Math.min(simpleInterest, remaining);
-      simpleInterest = round2(simpleInterest - fromSimple) ?? simpleInterest;
-      remaining = round2(remaining - fromSimple) ?? remaining;
+      simpleInterest = safeRound(simpleInterest - fromSimple, simpleInterest);
+      remaining = safeRound(remaining - fromSimple, remaining);
 
       const fromCompound = Math.min(compoundInterest, remaining);
-      compoundInterest = round2(compoundInterest - fromCompound) ?? compoundInterest;
-      remaining = round2(remaining - fromCompound) ?? remaining;
+      compoundInterest = safeRound(compoundInterest - fromCompound, compoundInterest);
+      remaining = safeRound(remaining - fromCompound, remaining);
 
-      if (remaining > 0) principal = round2(principal - remaining) ?? principal;
+      if (remaining > 0) principal = safeRound(principal - remaining, principal);
     }
 
-    if ((event.debt || 0) > 0) principal = round2(principal + event.debt) ?? principal;
+    if ((event.debt || 0) > 0) principal = safeRound(principal + event.debt, principal);
 
-    const totalToerekening = round2(simpleInterest + compoundInterest) ?? 0;
-    const totalSaldo = round2(principal + totalToerekening) ?? principal;
+    const totalToerekening = safeRound(simpleInterest + compoundInterest, 0);
+    const totalSaldo = safeRound(principal + totalToerekening, principal);
     results.push(
       outputRow(event, {
         days,
@@ -543,7 +554,15 @@ function calculateKapitalisatie(value) {
     void lastRate;
   }
 
-  return results;
+  return overflow ? null : results;
+}
+
+function invalidCalculation() {
+  return {
+    ok: false,
+    results: [],
+    errors: [{ field: "calculation", message: "Ongeldige berekening; resultaat is gewist.", rowIndex: null }],
+  };
 }
 
 export function calculateSchedule(raw) {
@@ -551,7 +570,9 @@ export function calculateSchedule(raw) {
   if (!validation.ok) return { ok: false, results: [], errors: validation.errors };
 
   const value = validation.value;
-  const results = value.kapitalisatie ? calculateKapitalisatie(value) : calculateDaproWeb(value);
+  const kapitalisatieActive = value.kapitalisatie && value.kapitalisatieDay !== null && value.kapitalisatieDay !== undefined;
+  const results = kapitalisatieActive ? calculateKapitalisatie(value) : calculateDaproWeb(value);
+  if (!results) return invalidCalculation();
   const safeResults = results.filter((row) =>
     [
       row.days,
@@ -566,7 +587,7 @@ export function calculateSchedule(raw) {
   );
 
   if (safeResults.length !== results.length || safeResults.some((row) => /NaN|Infinity/.test(row.date))) {
-    return { ok: false, results: [], errors: [{ field: "calculation", message: "Ongeldige berekening; resultaat is gewist.", rowIndex: null }] };
+    return invalidCalculation();
   }
 
   return { ok: true, results: safeResults, errors: [] };
@@ -610,7 +631,11 @@ function trimRaw(value) {
 }
 
 function shareNumber(value) {
-  return trimRaw(value);
+  const trimmed = trimRaw(value);
+  if (trimmed === "") return "";
+  // Canonicalize to a dot decimal so `,` stays a safe `e` field delimiter.
+  const parsed = parseFiniteNumber(trimmed);
+  return parsed === null ? trimmed : String(parsed);
 }
 
 export function parseShareEntries(entriesStr) {

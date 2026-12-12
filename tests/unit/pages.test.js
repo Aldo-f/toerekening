@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveRuntimePath } from "../../scripts/serve.js";
 
 const repositoryRoot = resolve(fileURLToPath(new URL("..", import.meta.url)), "..");
 
@@ -53,9 +54,9 @@ test("generated local Tailwind CSS has no external runtime imports/URLs; build i
   assert.equal(pkg.devDependencies["@tailwindcss/cli"], "4.3.5");
   assert.equal(pkg.scripts["build:css"], "tailwindcss -i styles/tailwind-input.css -o vendor/tailwind.css");
 
-  const lock = await readFile(resolve(repositoryRoot, "package-lock.json"), "utf8");
-  assert.ok(lock.includes('"node_modules/tailwindcss"'));
-  assert.ok(lock.includes('"version": "4.3.5"'));
+  const lock = JSON.parse(await readFile(resolve(repositoryRoot, "package-lock.json"), "utf8"));
+  assert.equal(lock.packages["node_modules/tailwindcss"]?.version, "4.3.5");
+  assert.equal(lock.packages["node_modules/@tailwindcss/cli"]?.version, "4.3.5");
 });
 
 test("no runtime HTML/JS source uses unsafe HTML insertion", async () => {
@@ -64,5 +65,34 @@ test("no runtime HTML/JS source uses unsafe HTML insertion", async () => {
     for (const unsafeSink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
       assert.equal(source.includes(unsafeSink), false, `${file}: ${unsafeSink}`);
     }
+  }
+});
+
+test("local server resolves only runtime assets and rejects dot-segments and repository internals", () => {
+  for (const allowed of ["/", "/index.html", "/src/app.js", "/src/core.js", "/vendor/chart.umd.js", "/vendor/tailwind.css"]) {
+    const resolved = resolveRuntimePath(allowed);
+    assert.ok(resolved, allowed);
+    assert.ok(resolved.startsWith(repositoryRoot), allowed);
+  }
+
+  for (const blocked of [
+    "/.git",
+    "/.git/config",
+    "/.git/HEAD",
+    "/package.json",
+    "/package-lock.json",
+    "/README.md",
+    "/AGENTS.md",
+    "/tests/unit/core.test.js",
+    "/scripts/serve.js",
+    "/styles/tailwind-input.css",
+    "/node_modules/.bin/playwright",
+    "/src/../.git/config",
+    "/src/%2e%2e/.git/config",
+    "/src/%2e%2e/package.json",
+    "/%2e%2e/secret.txt",
+    "/%00",
+  ]) {
+    assert.equal(resolveRuntimePath(blocked), null, blocked);
   }
 });

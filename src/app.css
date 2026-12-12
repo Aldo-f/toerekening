@@ -6,6 +6,12 @@ body {
   animation: fadeIn 0.3s ease-in-out;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .table-row-animate {
+    animation: none;
+  }
+}
+
 @keyframes fadeIn {
   from { opacity: 0; transform: translateY(5px); }
   to { opacity: 1; transform: translateY(0); }

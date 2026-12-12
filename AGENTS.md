@@ -10,10 +10,10 @@
 - GitHub repo current branch at inspection `kepler/add-project-documentation`; Pages trigger `main`; `workflow_dispatch`; permissions `contents: read`, `pages: write`, `id-token: write`.
 - `.github/workflows/deploy.yml` `actions/checkout@v4`, `actions/configure-pages@v4`, `actions/upload-pages-artifact@v3`, `actions/deploy-pages@v4`.
 - `npm run prepare:pages` runs `scripts/prepare-pages.js`; artifact `_site`; copies `index.html`, `src`, `vendor`. No runtime build; generated `vendor/tailwind.css` must be checked in.
-- `npm start` runs `scripts/serve.js`; default `http://127.0.0.1:8000`; `PORT`, `HOST`.
-- Node `>=18`; test `@playwright/test` `1.65.2`; Chart.js `4.4.9`.
+- `npm start` runs `scripts/serve.js`; default `http://127.0.0.1:8000`; `PORT`, `HOST`; serves only runtime top-level paths `index.html`, `src/`, `vendor/` (never `.git`, tests, or package files).
+- Node `>=20`; test `@playwright/test` `1.65.2`; Chart.js `4.4.9`.
 - `npm test`; `npm run test:unit`; `npm run test:e2e`; `npm run test:e2e:install`; `npm run prepare:pages`. `npm run build:css` only regenerates checked-in Tailwind CSS. No lint commands.
-- `npm run test:unit` uses `node --test tests/unit`; `npm run test:e2e` uses `playwright test`; Playwright `testDir=tests/e2e`; webServer `npm start`; baseURL `http://127.0.0.1:8000`.
+- `npm run test:unit` uses `node --test tests/unit/core.test.js tests/unit/pages.test.js` (explicit files: Node 22 rejects a bare directory and Node 20 rejects globs); `npm run test:e2e` uses `playwright test`; Playwright `testDir=tests/e2e`; webServer `npm start`; baseURL `http://127.0.0.1:8000`.
 - UI `lang="nl"`; Dutch labels; title `Toerekening Calculator`.
 - Original verified defaults `initialDebt=3000`; `initialRate=2`; `initialDate=22/05/2016`.
 - Reset restores those fields; removes entries; kapitalisatie off + blank + hidden; clears output/chart/share/query/errors/status/spinners; `aria-describedby=formErrors` remains pointing to the empty error region; `history.replaceState` base; pending debounce cancelled.
@@ -59,18 +59,17 @@
 - Kapitalisatie legal/financial requirements need confirmation: art. 5.207 BW anatocisme, explicit contractual clause OR judicial dunning, conditions, source, effective date, accumulation vs periodic capitalization vs payment, periodicity, boundary, accumulated-interest eligibility, payment order, rounding, authoritative examples. Do not invent legal semantics. Default no kapitalisatie; legality is user's responsibility.
 - CSV `resultsToCsv(lastResults)`, raw result; `exportCsv`; `exportExcel` alias; `toerekening.csv`; `text/csv;charset=utf-8;`.
 - CSV headers `Datum;Dagen;Schuld;Afbetaling;Rentevoet;Hoofdsom;Interest;Toerekening;Saldo`. No `Totaal`.
-- CSV `;`; comma decimal; `formatCsvNumber(...,2)`; BOM `\ufeff`; `\n`; `csvEscape`; `"`→`""`; quote `;`,`,`,`"`,CR,LF,leading/trailing; Unicode; no `€`; no `-`; no DOM scraping; no stale; object URL revoked. No `innerHTML`.
+- CSV `;`; comma decimal; `formatCsvNumber(...,2)`; BOM `\ufeff`; `\n`; `csvEscape`; `"`→`""`; quote `;`,`,`,`"`,CR,LF,leading/trailing; Unicode; no `€`/`formatEuro` artifacts (valid negative payments keep `-`); no DOM scraping; no stale; object URL revoked. No `innerHTML`.
 - `resultsToCsv` reads `schuld`/`afbetaling`/`hoofdsom` or original `debt`/`payment`/`principal` aliases where present. `rate`,`interest`,`toerekening`,`saldo`.
 - README `README.md` full contract + disclaimer + DaproWeb verification + run/test/Pages + limitations. Verified purpose/disclaimer/run/actual fields/payments/calculation/share/CSV/deployment/structure/contributing/limitations.
 - Disclaimer not legal/financial advice; current law + professional verification; no warranty; kapitalisatie pending legal confirmation.
 - Fictional test data only. No private payment schedules, real share URLs/query strings, secrets, `.npmrc`, `.env`, customer data, generated `node_modules`, `_site`, test output in commits.
 - Code style existing repo simple JS; keep pure logic in `src/core.js`; DOM separate `src/app.js`; no dependencies unless real script + lockfile + docs. Keep GitHub Pages `_site` packaging + local runtime assets. No query-derived HTML.
 
-## Source verification notes
+## Verification notes
 
-- Original repo inspection `git status`,`git diff`,`git log`,`git remote`,`git branch`; original single `index.html`; original `k=1`→`22/05/2018`; original `k=1`,`k`,`e`,`d`,`r`,`s`; original `e`; original `totaal`; original kapitalisatie; original `innerHTML`; original `calcDays`,`calcInterest`,`round2`,`formatEuro`,`formatDate`,`formatDateForInput`,`parseDate`,`parseInputDate`; original GitHub Pages `.`.
-- Original `k=1` + historical commits `Fix k=1 backward compat maps to 22/05/2018`, `Fix kapitalisatie date calculation`, `add missing showLoading`.
-- Verified current app + unit + Playwright tests are source of truth after implementation.
-- External verification DaproWeb public + shipped JS; matching fictional schedules; DaproWeb output `nl-BE`, `Saldo`, no `Totaal`, `Saldo=Hoofdsom+Toerekening`; verified payment `-50`,`-60`,`-70`; verified `-70` followup; verified extra `schuld`; verified leap custom `366`; verified `365`; verified legal `366` branch + legal schedule separately; verified verified no kapitalisatie; verified first-event `afbetaling` boundary; verified DaproWeb invalid-input discrepancies not reproduced because acceptance checklist requires rejecting invalid input.
-- DaproWeb `e` original fields called `schuld`,`afbetaling`,`rate`; this repo share `e` uses `debt`,`payment`,`rate`. Valid matching schedule conversion tested.
-- `git status` final checks + full `npm test` + `npm run prepare:pages` report actual output; no claim unrun checks. No GitHub Pages live deployment unless separately performed. No legal review. No independent authoritative kapitalisatie source unless separately added.
+- Checked-in unit + Playwright tests and verified DaproWeb fixtures are the source of truth; report only checks actually run.
+- DaproWeb matching applies to valid, chronologically ordered schedules with kapitalisatie off. Do not loosen validation to match DaproWeb invalid-input behavior.
+- DaproWeb share `e` fields are `schuld`,`afbetaling`,`rate`; this repo's `e` uses `debt`,`payment`,`rate`. Test conversions with fictional schedules only.
+- No legal review, live Pages deployment, or authoritative kapitalisatie matching claim unless separately performed and recorded.
+- Keep reproduction history and external-verification narrative in the PR description or README verification section; keep this file limited to rules.
