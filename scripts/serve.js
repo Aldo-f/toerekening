@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, relative as relativePath, resolve, sep } from "node:path";
@@ -5,6 +6,15 @@ import { fileURLToPath } from "node:url";
 
 const repositoryRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const runtimeTopLevels = new Set(["index.html", "src", "vendor"]);
+
+function decodeUrlPath(urlPath) {
+  try {
+    const decoded = decodeURIComponent(urlPath.split("?")[0].split("#")[0]);
+    return decoded.includes("\0") ? null : decoded;
+  } catch {
+    return null;
+  }
+}
 
 const contentTypes = {
   ".html": "text/html; charset=utf-8",
@@ -23,13 +33,8 @@ const contentTypes = {
 };
 
 export function resolveRuntimePath(urlPath) {
-  let decoded;
-  try {
-    decoded = decodeURIComponent(urlPath.split("?")[0].split("#")[0]);
-  } catch {
-    return null;
-  }
-  if (decoded.includes("\0")) return null;
+  const decoded = decodeUrlPath(urlPath);
+  if (decoded === null) return null;
 
   const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
   const fullPath = normalize(resolve(join(repositoryRoot, relative)));
@@ -42,6 +47,11 @@ export function resolveRuntimePath(urlPath) {
   return fullPath;
 }
 
+export function requestPathStatus(urlPath) {
+  if (decodeUrlPath(urlPath) === null) return 400;
+  return resolveRuntimePath(urlPath) ? 200 : 404;
+}
+
 export function createRuntimeServer() {
   return createServer(async (request, response) => {
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -52,8 +62,9 @@ export function createRuntimeServer() {
 
     const fullPath = resolveRuntimePath(request.url || "/");
     if (!fullPath) {
-      response.writeHead(400);
-      response.end("Bad request");
+      const status = requestPathStatus(request.url || "/");
+      response.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end(status === 404 ? "Not found" : "Bad request");
       return;
     }
 
@@ -83,5 +94,31 @@ function startServer() {
   });
 }
 
-const entryPath = process.argv[1] ? resolve(process.argv[1]) : "";
-if (entryPath === fileURLToPath(import.meta.url)) startServer();
+function realpathOfFile(candidate) {
+  try {
+    return statSync(candidate).isFile() ? realpathSync(candidate) : null;
+  } catch {
+    return null;
+  }
+}
+
+function realpathOfEntry(entryArg) {
+  const entry = resolve(entryArg);
+  for (const candidate of [entry, `${entry}.js`, `${entry}.json`, `${entry}.node`]) {
+    const resolvedPath = realpathOfFile(candidate);
+    if (resolvedPath) return resolvedPath;
+  }
+  return null;
+}
+
+export function isEntryPoint(entryArg, moduleUrl) {
+  if (!entryArg) return false;
+  try {
+    const modulePath = realpathOfFile(fileURLToPath(moduleUrl));
+    return modulePath !== null && realpathOfEntry(entryArg) === modulePath;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint(process.argv[1], import.meta.url)) startServer();

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { resolveRuntimePath } from "../../scripts/serve.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isEntryPoint, requestPathStatus, resolveRuntimePath } from "../../scripts/serve.js";
 
 const repositoryRoot = resolve(fileURLToPath(new URL("..", import.meta.url)), "..");
 
@@ -95,4 +95,23 @@ test("local server resolves only runtime assets and rejects dot-segments and rep
   ]) {
     assert.equal(resolveRuntimePath(blocked), null, blocked);
   }
+
+  // Well-formed but unserved paths are 404; malformed paths stay 400.
+  assert.equal(requestPathStatus("/"), 200);
+  assert.equal(requestPathStatus("/src/app.js"), 200);
+  for (const missing of ["/package.json", "/.git/config", "/.git/HEAD", "/nope.txt", "/src/../.git/config", "/%2e%2e/secret.txt"]) {
+    assert.equal(requestPathStatus(missing), 404, missing);
+  }
+  for (const malformed of ["/%00", "/%E0%A4%A"]) {
+    assert.equal(requestPathStatus(malformed), 400, malformed);
+  }
+});
+
+test("server entry detection follows realpaths and resolves extensionless script args", () => {
+  const servePath = resolve(repositoryRoot, "scripts/serve.js");
+  const serveUrl = pathToFileURL(servePath).href;
+  assert.equal(isEntryPoint(servePath, serveUrl), true);
+  assert.equal(isEntryPoint(resolve(repositoryRoot, "scripts/serve"), serveUrl), true);
+  assert.equal(isEntryPoint(servePath, pathToFileURL(resolve(repositoryRoot, "scripts/prepare-pages.js")).href), false);
+  assert.equal(isEntryPoint("", serveUrl), false);
 });
