@@ -63,9 +63,10 @@ function normalizeRate(value) {
 function readOverride(overrides, key) {
   if (!overrides) return { present: false, value: null };
   if (overrides instanceof Map) {
-    return overrides.has(key)
-      ? { present: true, value: normalizeRate(overrides.get(key)) }
-      : { present: false, value: null };
+    if (overrides.has(key)) return { present: true, value: normalizeRate(overrides.get(key)) };
+    const numericKey = Number(key);
+    if (overrides.has(numericKey)) return { present: true, value: normalizeRate(overrides.get(numericKey)) };
+    return { present: false, value: null };
   }
   if (typeof overrides === "object" && Object.hasOwn(overrides, key)) {
     return { present: true, value: normalizeRate(overrides[key]) };
