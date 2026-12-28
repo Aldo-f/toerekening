@@ -958,7 +958,12 @@ export function parseLegalRatesParam(value) {
 
 function readLegalRateFromTable(rates, key) {
   if (!rates) return null;
-  if (rates instanceof Map) return rates.has(key) ? rates.get(key) : null;
+  if (rates instanceof Map) {
+    if (rates.has(key)) return rates.get(key);
+    const numericKey = Number(key);
+    if (rates.has(numericKey)) return rates.get(numericKey);
+    return null;
+  }
   if (typeof rates === "object" && Object.hasOwn(rates, key)) return rates[key];
   return null;
 }
