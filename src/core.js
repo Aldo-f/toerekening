@@ -2,7 +2,7 @@
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-export const SHARE_QUERY_KEYS = Object.freeze(["k", "e", "d", "r", "s"]);
+export const SHARE_QUERY_KEYS = Object.freeze(["k", "e", "d", "r", "s", "w", "wr"]);
 export const CSV_HEADERS = Object.freeze([
   "Datum",
   "Dagen",
@@ -24,14 +24,7 @@ export function isBlank(value) {
   return value === null || value === undefined || String(value).trim() === "";
 }
 
-export function parseFiniteNumber(value) {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value !== "string") return null;
-
-  const trimmed = value.trim();
-  if (trimmed === "") return null;
-
+function parseStrictFiniteNumberString(trimmed) {
   if (NUMBER_DOT_RE.test(trimmed)) {
     const parsed = Number(trimmed);
     return Number.isFinite(parsed) ? parsed : null;
@@ -43,6 +36,119 @@ export function parseFiniteNumber(value) {
   }
 
   return null;
+}
+
+const MAX_EXPRESSION_LENGTH = 512;
+const MAX_EXPRESSION_DEPTH = 32;
+const EXPRESSION_NUMBER_RE = /^(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?/;
+
+// Safe arithmetic parser for simple sums in number fields. No eval/Function.
+export function evaluateNumericExpression(value) {
+  if (typeof value !== "string") return null;
+  const input = value.trim();
+  if (input === "" || input.length > MAX_EXPRESSION_LENGTH) return null;
+
+  let index = 0;
+  let depth = 0;
+
+  function skipWhitespace() {
+    while (index < input.length && /\s/.test(input[index])) index += 1;
+  }
+
+  function parseNumber() {
+    skipWhitespace();
+    const match = EXPRESSION_NUMBER_RE.exec(input.slice(index));
+    if (!match) return null;
+    index += match[0].length;
+    const parsed = Number(match[0].replace(",", "."));
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function parsePrimary() {
+    skipWhitespace();
+    if (input[index] === "(") {
+      depth += 1;
+      if (depth > MAX_EXPRESSION_DEPTH) return null;
+      index += 1;
+      const inner = parseExpression();
+      if (inner === null) return null;
+      skipWhitespace();
+      if (input[index] !== ")") return null;
+      index += 1;
+      depth -= 1;
+      return inner;
+    }
+    return parseNumber();
+  }
+
+  function parseUnary() {
+    skipWhitespace();
+    if (input[index] === "+" || input[index] === "-") {
+      const operator = input[index];
+      index += 1;
+      depth += 1;
+      if (depth > MAX_EXPRESSION_DEPTH) return null;
+      const operand = parseUnary();
+      depth -= 1;
+      if (operand === null) return null;
+      return operator === "-" ? -operand : operand;
+    }
+    return parsePrimary();
+  }
+
+  function parseTerm() {
+    let left = parseUnary();
+    if (left === null) return null;
+    for (;;) {
+      skipWhitespace();
+      const operator = input[index];
+      if (operator !== "*" && operator !== "/") break;
+      index += 1;
+      const right = parseUnary();
+      if (right === null) return null;
+      if (operator === "/" && right === 0) return null;
+      left = operator === "*" ? left * right : left / right;
+      if (!Number.isFinite(left)) return null;
+    }
+    return left;
+  }
+
+  function parseExpression() {
+    let left = parseTerm();
+    if (left === null) return null;
+    for (;;) {
+      skipWhitespace();
+      const operator = input[index];
+      if (operator !== "+" && operator !== "-") break;
+      index += 1;
+      const right = parseTerm();
+      if (right === null) return null;
+      left = operator === "+" ? left + right : left - right;
+      if (!Number.isFinite(left)) return null;
+    }
+    return left;
+  }
+
+  const result = parseExpression();
+  if (result === null) return null;
+  skipWhitespace();
+  if (index !== input.length) return null;
+  if (!Number.isFinite(result)) return null;
+  return Object.is(result, -0) ? 0 : result;
+}
+
+export function parseFiniteNumber(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string") return null;
+
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+
+  const strict = parseStrictFiniteNumberString(trimmed);
+  if (strict !== null) return strict;
+
+  return evaluateNumericExpression(trimmed);
 }
 
 export function parseFiniteNumberOrBlank(value) {
@@ -213,7 +319,7 @@ function readRequiredNumber(raw, field, label, errors) {
   }
   const parsed = parseFiniteNumber(raw);
   if (parsed === null) {
-    validationError(errors, field, `${label} moet een geldig eindig getal zijn.`);
+    validationError(errors, field, `${label} moet een geldig eindig getal of een eenvoudige som zijn.`);
     return 0;
   }
   return parsed;
@@ -223,7 +329,7 @@ function readOptionalNumber(raw, field, label, errors, blankValue = 0) {
   if (isBlank(raw)) return blankValue;
   const parsed = parseFiniteNumber(raw);
   if (parsed === null) {
-    validationError(errors, field, `${label} moet een geldig eindig getal zijn.`);
+    validationError(errors, field, `${label} moet een geldig eindig getal of een eenvoudige som zijn.`);
     return blankValue;
   }
   return parsed;
@@ -237,15 +343,28 @@ function rowHasContent(row) {
 export function validateCalculationInput(raw) {
   const input = raw || {};
   const errors = [];
+  const legalInterest = input.legalInterest === true;
 
   const initialDebt = readRequiredNumber(input.initialDebt, "initialDebt", "Initiële schuld", errors);
   if (initialDebt < 0) validationError(errors, "initialDebt", "Initiële schuld mag niet negatief zijn.");
 
-  const initialRate = readRequiredNumber(input.initialRate, "initialRate", "Rentevoet", errors);
+  let initialRate = 0;
+  if (!legalInterest) {
+    initialRate = readRequiredNumber(input.initialRate, "initialRate", "Rentevoet", errors);
+  } else if (!isBlank(input.initialRate)) {
+    const parsedInitialRate = parseFiniteNumber(input.initialRate);
+    initialRate = parsedInitialRate === null ? 0 : parsedInitialRate;
+  }
 
   const initialDateComponents = parseDateDdMmYyyy(input.initialDate || "");
   if (!initialDateComponents) validationError(errors, "initialDate", "Startdatum moet een geldige datum zijn (dd/mm/yyyy).");
   const initialDay = calendarDayNumberFromComponents(initialDateComponents);
+
+  if (legalInterest && initialDateComponents) {
+    if (initialDateComponents.year < 1900 || initialDateComponents.year > 2100) {
+      validationError(errors, "initialDate", "Startdatum moet in wettelijke modus een jaar tussen 1900 en 2100 hebben.");
+    }
+  }
 
   let kapitalisatieDateComponents = null;
   let kapitalisatieDay = null;
@@ -266,6 +385,7 @@ export function validateCalculationInput(raw) {
   const rawEntries = Array.isArray(input.entries) ? input.entries : [];
   const entries = [];
   let lastDay = initialDay;
+  let lastLegalEventYear = null;
 
   rawEntries.forEach((row, index) => {
     if (!rowHasContent(row)) return;
@@ -286,10 +406,19 @@ export function validateCalculationInput(raw) {
       if (lastDay !== null && eventDay < lastDay) {
         validationError(errors, `${fieldPrefix}.date`, "Datums moeten elkaar in tijd opvolgen; vroegere datums zijn ongeldig.", rowIndex);
       }
-      if (lastDay !== null && eventDay === lastDay && eventDay !== initialDay) {
-        validationError(errors, `${fieldPrefix}.date`, "Datums moeten elkaar in tijd opvolgen; dubbele datums zijn ongeldig.", rowIndex);
+      if (eventDay !== null) lastDay = Math.max(lastDay, eventDay);
+      if (legalInterest) {
+        if (eventDateComponents.year < 1900 || eventDateComponents.year > 2100) {
+          validationError(
+            errors,
+            `${fieldPrefix}.date`,
+            "Datum moet in wettelijke modus een jaar tussen 1900 en 2100 hebben.",
+            rowIndex,
+          );
+        } else if (lastLegalEventYear === null || eventDateComponents.year > lastLegalEventYear) {
+          lastLegalEventYear = eventDateComponents.year;
+        }
       }
-      if (eventDay !== null && eventDay > lastDay) lastDay = eventDay;
     }
 
     const debt = readOptionalNumber(row.debt, `${fieldPrefix}.debt`, "Schuld", errors, 0);
@@ -299,9 +428,11 @@ export function validateCalculationInput(raw) {
     if (payment > 0) validationError(errors, `${fieldPrefix}.payment`, "Afbetaling moet een geldig negatief bedrag zijn (of nul).", rowIndex);
 
     let rate = null;
-    if (!isBlank(row.rate)) {
+    if (!legalInterest && !isBlank(row.rate)) {
       rate = parseFiniteNumber(row.rate);
-      if (rate === null) validationError(errors, `${fieldPrefix}.rate`, "Rentevoet moet een geldig eindig getal zijn.", rowIndex);
+      if (rate === null) {
+        validationError(errors, `${fieldPrefix}.rate`, "Rentevoet moet een geldig eindig getal of een eenvoudige som zijn.", rowIndex);
+      }
     }
 
     if (eventDateComponents && eventDay !== null) {
@@ -316,6 +447,40 @@ export function validateCalculationInput(raw) {
     }
   });
 
+  const legalRates = {};
+  if (legalInterest) {
+    if (input.legalRatesInvalid === true) {
+      validationError(errors, "wr", "Wettelijke rentetabel in deel-URL is ongeldig.");
+    } else {
+      const startYear = initialDateComponents?.year;
+      const startYearInRange = startYear !== undefined && startYear >= 1900 && startYear <= 2100;
+      if (startYearInRange) {
+        const endYear = Math.max(startYear, lastLegalEventYear ?? startYear);
+        const providedRates = input.legalRates && typeof input.legalRates === "object" ? input.legalRates : {};
+        for (let year = startYear; year <= endYear; year += 1) {
+          const key = String(year);
+          const hasRate = Object.hasOwn(providedRates, key) && !isBlank(providedRates[key]);
+          if (!hasRate) {
+            validationError(errors, `legalRates[${key}]`, `Geen wettelijke rentevoet voor jaar ${key}.`);
+            continue;
+          }
+          const parsedRate = parseFiniteNumber(providedRates[key]);
+          if (parsedRate === null) {
+            validationError(
+              errors,
+              `legalRates[${key}]`,
+              `Wettelijke rentevoet voor jaar ${key} moet een geldig eindig getal of een eenvoudige som zijn.`,
+            );
+          } else if (parsedRate < 0) {
+            validationError(errors, `legalRates[${key}]`, `Wettelijke rentevoet voor jaar ${key} mag niet negatief zijn.`);
+          } else {
+            legalRates[key] = parsedRate;
+          }
+        }
+      }
+    }
+  }
+
   return {
     ok: errors.length === 0,
     errors,
@@ -328,6 +493,9 @@ export function validateCalculationInput(raw) {
       kapitalisatieDate: kapitalisatieDateComponents ? formatDateComponents(kapitalisatieDateComponents) : "",
       kapitalisatieDay,
       entries,
+      legalInterest,
+      legalRates,
+      legalRatesInvalid: input.legalRatesInvalid === true,
     },
   };
 }
@@ -348,6 +516,7 @@ function outputRow(event, fields) {
     interest: round2(fields.interest),
     toerekening,
     saldo,
+    kind: event.kind || "payment",
     // Original share/render naming aliases; output contract has no `totaal`.
     debt: Number.isFinite(event.debt) ? event.debt : 0,
     payment: Number.isFinite(event.payment) ? event.payment : 0,
@@ -379,15 +548,66 @@ function baseEvents(value) {
     date: value.initialDate,
     debt: 0,
     payment: 0,
-    rate: value.initialRate,
+    rate: value.legalInterest ? null : value.initialRate,
     originalIndex: -1,
   };
   const payments = value.entries.map((entry) => ({ kind: "payment", ...entry }));
   return [initial, ...payments];
 }
 
+const EVENT_KIND_PRIORITY = Object.freeze({
+  initial: 0,
+  "legal-boundary": 1,
+  kapitalisatie: 2,
+  payment: 3,
+});
+
+function sortEvents(events) {
+  return events.sort(
+    (a, b) =>
+      a.dayNumber - b.dayNumber ||
+      (EVENT_KIND_PRIORITY[a.kind] ?? 9) - (EVENT_KIND_PRIORITY[b.kind] ?? 9) ||
+      a.originalIndex - b.originalIndex,
+  );
+}
+
+function yearFromDayNumber(dayNumber) {
+  return new Date(dayNumber * MS_PER_DAY).getUTCFullYear();
+}
+
+function insertLegalBoundaries(events, value) {
+  if (!value.legalInterest || !events.length) return events;
+  const firstDay = events[0].dayNumber;
+  const lastDay = events[events.length - 1].dayNumber;
+  const startYear = yearFromDayNumber(firstDay);
+  const lastYear = yearFromDayNumber(lastDay);
+  for (let year = startYear + 1; year <= lastYear; year += 1) {
+    const previousYear = year - 1;
+    const previousRate = value.legalRates[String(previousYear)];
+    const newRate = value.legalRates[String(year)];
+    if (previousRate === undefined || newRate === undefined) continue;
+    const rateChanged = previousRate !== newRate;
+    const yearLengthChanged = isLeapYear(previousYear) !== isLeapYear(year);
+    if (!rateChanged && !yearLengthChanged) continue;
+    const boundaryDay = calendarDayNumberFromComponents({ year, month: 1, day: 1 });
+    if (boundaryDay === null || boundaryDay <= firstDay || boundaryDay > lastDay) continue;
+    if (events.some((event) => event.kind === "legal-boundary" && event.dayNumber === boundaryDay)) continue;
+    events.push({
+      kind: "legal-boundary",
+      dayNumber: boundaryDay,
+      date: formatDayNumber(boundaryDay),
+      debt: 0,
+      payment: 0,
+      rate: newRate,
+      originalIndex: Number.MAX_SAFE_INTEGER,
+    });
+  }
+  return events;
+}
+
 function insertKapitalisatieBoundary(events, kapitalisatieDay) {
   if (kapitalisatieDay === null || kapitalisatieDay === undefined) return events;
+  if (!events.length) return events;
   const firstDay = events[0].dayNumber;
   const lastDay = events[events.length - 1].dayNumber;
   const alreadyPresent = events.some((event) => event.dayNumber === kapitalisatieDay);
@@ -401,18 +621,57 @@ function insertKapitalisatieBoundary(events, kapitalisatieDay) {
       rate: null,
       originalIndex: Number.MAX_SAFE_INTEGER,
     });
-    events.sort((a, b) => a.dayNumber - b.dayNumber || a.originalIndex - b.originalIndex);
   }
   return events;
 }
 
+function applyRatePlan(events, value) {
+  if (value.legalInterest) {
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index];
+      const eventYear = yearFromDayNumber(event.dayNumber);
+      // Display column shows the rate on the event date (new rate on a 1 January row).
+      event.rate = value.legalRates[String(eventYear)] ?? 0;
+      if (index === 0) {
+        event.accrualRate = event.rate;
+        event.yearDenominator = isLeapYear(eventYear) ? 366 : 365;
+      } else {
+        const periodStartYear = yearFromDayNumber(events[index - 1].dayNumber);
+        // Accrual uses the rate and leap denominator of the period-start year.
+        event.accrualRate = value.legalRates[String(periodStartYear)] ?? 0;
+        event.yearDenominator = isLeapYear(periodStartYear) ? 366 : 365;
+      }
+    }
+    return events;
+  }
+
+  resolveRates(events, value.initialRate);
+  for (const event of events) {
+    event.accrualRate = event.rate ?? 0;
+    event.yearDenominator = 365;
+  }
+  return events;
+}
+
+function buildEvents(value, kapitalisatieActive, kapitalisatieDay) {
+  let events = sortEvents(baseEvents(value));
+  if (value.legalInterest) {
+    insertLegalBoundaries(events, value);
+    events = sortEvents(events);
+  }
+  if (kapitalisatieActive) {
+    insertKapitalisatieBoundary(events, kapitalisatieDay);
+    events = sortEvents(events);
+  }
+  applyRatePlan(events, value);
+  return events;
+}
+
 function calculateDaproWeb(value) {
-  const events = resolveRates(baseEvents(value), value.initialRate);
+  const events = buildEvents(value, false, null);
   const results = [];
-  let previousDate = value.initialDay;
   let hoofdsom = round2(value.initialDebt) ?? 0;
   let toerekening = 0;
-  let saldo = round2(hoofdsom + toerekening) ?? hoofdsom;
 
   const first = events[0];
   results.push(
@@ -425,8 +684,8 @@ function calculateDaproWeb(value) {
     }),
   );
   // Match DaproWeb initial event: first-event `afbetaling` is rendered but not applied.
-  // In the original repo, payments are separate strictly-later events.
-  previousDate = first.dayNumber;
+  // In the original repo, payments are separate events on or after start.
+  let previousDate = first.dayNumber;
 
   for (let index = 1; index < events.length; index++) {
     const event = events[index];
@@ -435,10 +694,10 @@ function calculateDaproWeb(value) {
     const m = results[index - 1];
     const eventSchuld = event.debt || 0;
     const eventAfbetaling = event.payment || 0;
-    const rate = event.rate || 0;
+    const rate = value.legalInterest ? event.accrualRate : event.rate || 0;
 
     const interestBase = m.toerekening > 0 ? m.hoofdsom : m.saldo;
-    const yearDenominator = 365;
+    const yearDenominator = value.legalInterest ? event.yearDenominator : 365;
     const interestRaw = (interestBase * days * rate) / (100 * yearDenominator);
 
     let toerekeningRaw;
@@ -476,9 +735,7 @@ function calculateDaproWeb(value) {
 function calculateKapitalisatie(value) {
   const kapitalisatieDay = value.kapitalisatieDay;
   const kapitalisatieActive = value.kapitalisatie && kapitalisatieDay !== null && kapitalisatieDay !== undefined;
-  let events = baseEvents(value);
-  if (kapitalisatieActive) insertKapitalisatieBoundary(events, kapitalisatieDay);
-  events = resolveRates(events, value.initialRate);
+  const events = buildEvents(value, kapitalisatieActive, kapitalisatieDay);
 
   const results = [];
   let overflow = false;
@@ -494,7 +751,6 @@ function calculateKapitalisatie(value) {
   let simpleInterest = 0;
   let compoundInterest = 0;
   let previousDate = value.initialDay;
-  let lastRate = value.initialRate;
 
   results.push(
     outputRow(events[0], {
@@ -512,9 +768,11 @@ function calculateKapitalisatie(value) {
     const periodStartDay = previousDate;
     const compoundingThisPeriod = kapitalisatieActive && periodStartDay >= kapitalisatieDay;
     const interestBase = compoundingThisPeriod && compoundInterest > 0 ? principal + compoundInterest : principal;
+    const periodRate = value.legalInterest ? event.accrualRate : event.rate;
+    const yearDenominator = value.legalInterest ? event.yearDenominator : 365;
     // Recommended corrected model under documented assumptions. Keep kapitalisatie
     // accrual separate from verified DaproWeb matching; legal semantics need confirmation.
-    const interest = safeRound(calcInterest(interestBase, event.rate, days), 0);
+    const interest = safeRound(calcInterest(interestBase, periodRate, days, yearDenominator), 0);
 
     if (compoundingThisPeriod) compoundInterest = safeRound(compoundInterest + interest, compoundInterest);
     else simpleInterest = safeRound(simpleInterest + interest, simpleInterest);
@@ -550,8 +808,6 @@ function calculateKapitalisatie(value) {
     );
 
     previousDate = event.dayNumber;
-    lastRate = event.rate;
-    void lastRate;
   }
 
   return overflow ? null : results;
@@ -675,17 +931,125 @@ export function kapitalisatieDateFromQuery(value) {
   return String(value);
 }
 
+const STRICT_SHARE_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+export function parseLegalRatesParam(value) {
+  if (typeof value !== "string") return { ok: false, rates: {} };
+  const input = value.trim();
+  if (input === "") return { ok: false, rates: {} };
+  const rates = {};
+  for (const piece of input.split("|")) {
+    const parts = piece.split(":");
+    if (parts.length !== 2) return { ok: false, rates: {} };
+    const yearText = parts[0];
+    const rateText = parts[1].trim();
+    if (!/^\d{4}$/.test(yearText)) return { ok: false, rates: {} };
+    const year = Number(yearText);
+    if (!Number.isInteger(year) || year < 1900 || year > 2100) return { ok: false, rates: {} };
+    const key = String(year);
+    if (Object.hasOwn(rates, key)) return { ok: false, rates: {} };
+    if (!STRICT_SHARE_NUMBER_RE.test(rateText)) return { ok: false, rates: {} };
+    const parsed = Number(rateText);
+    if (!Number.isFinite(parsed) || parsed < 0) return { ok: false, rates: {} };
+    rates[key] = Object.is(parsed, -0) ? 0 : parsed;
+  }
+  return { ok: true, rates };
+}
+
+function readLegalRateFromTable(rates, key) {
+  if (!rates) return null;
+  if (rates instanceof Map) {
+    if (rates.has(key)) return rates.get(key);
+    const numericKey = Number(key);
+    if (rates.has(numericKey)) return rates.get(numericKey);
+    return null;
+  }
+  if (typeof rates === "object" && Object.hasOwn(rates, key)) return rates[key];
+  return null;
+}
+
+export function formatLegalRatesParam(rates, yearsForTable) {
+  let keys;
+  if (Array.isArray(yearsForTable)) {
+    keys = yearsForTable.map((year) => String(year));
+  } else {
+    if (!rates) return "";
+    if (rates instanceof Map) keys = [...rates.keys()].map(String);
+    else if (typeof rates === "object") keys = Object.keys(rates);
+    else keys = [];
+    keys = [...new Set(keys)].sort((a, b) => Number(a) - Number(b));
+  }
+  const pieces = [];
+  for (const key of [...new Set(keys)]) {
+    if (!/^\d{4}$/.test(key)) continue;
+    const parsed = parseFiniteNumber(readLegalRateFromTable(rates, key));
+    if (parsed === null || parsed < 0) continue;
+    pieces.push(`${key}:${String(Object.is(parsed, -0) ? 0 : parsed)}`);
+  }
+  return pieces.join("|");
+}
+
+function neededLegalShareYears(raw) {
+  const initialDate = parseDateDdMmYyyy(trimRaw(raw.initialDate ?? raw.s ?? ""));
+  const entriesSource = raw.entries || raw.e;
+  const entries = Array.isArray(entriesSource)
+    ? entriesSource
+    : typeof entriesSource === "string"
+      ? parseShareEntries(entriesSource)
+      : [];
+  let startYear = initialDate ? initialDate.year : null;
+  if (startYear !== null && (startYear < 1900 || startYear > 2100)) startYear = null;
+  let lastYear = startYear;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const parsedDate = parseDateDdMmYyyy(trimRaw(entry.date ?? ""));
+    if (!parsedDate || parsedDate.year < 1900 || parsedDate.year > 2100) continue;
+    lastYear = lastYear === null ? parsedDate.year : Math.max(lastYear, parsedDate.year);
+  }
+  if (startYear === null) {
+    const rates = raw.legalRates;
+    if (!rates) return [];
+    const keys = rates instanceof Map ? [...rates.keys()] : Object.keys(rates);
+    return keys
+      .map(String)
+      .filter((key) => /^\d{4}$/.test(key) && Number(key) >= 1900 && Number(key) <= 2100)
+      .sort((a, b) => Number(a) - Number(b));
+  }
+  const endYear = lastYear === null || lastYear < startYear ? startYear : lastYear;
+  const years = [];
+  for (let year = startYear; year <= endYear; year += 1) years.push(String(year));
+  return years;
+}
+
 export function buildShareUrl(raw, baseUrl) {
   const params = new URLSearchParams();
+  const legalInterest = raw.legalInterest === true;
+  const initialRateRaw = raw.initialRate ?? raw.r ?? "";
+  const initialRateForShare =
+    legalInterest && parseFiniteNumber(initialRateRaw) === null ? "" : initialRateRaw;
   params.set("d", shareNumber(raw.initialDebt ?? raw.d ?? ""));
-  params.set("r", shareNumber(raw.initialRate ?? raw.r ?? ""));
+  params.set("r", shareNumber(initialRateForShare));
   params.set("s", trimRaw(raw.initialDate ?? raw.s ?? ""));
+
+  if (legalInterest) {
+    params.set("w", "1");
+    const years = neededLegalShareYears(raw);
+    params.set("wr", formatLegalRatesParam(raw.legalRates, years));
+  }
 
   if (raw.kapitalisatie) {
     params.set("k", trimRaw(raw.kapitalisatieDate ?? raw.k ?? ""));
   }
 
-  const entries = shareEntries(raw.entries || raw.e || []);
+  const entrySource = raw.entries || raw.e || [];
+  const entriesForShare =
+    legalInterest && Array.isArray(entrySource)
+      ? entrySource.map((entry) => ({
+          ...entry,
+          rate: parseFiniteNumber(entry.rate) === null ? "" : entry.rate,
+        }))
+      : entrySource;
+  const entries = shareEntries(entriesForShare);
   if (entries) params.set("e", entries);
 
   const url = new URL(baseUrl);

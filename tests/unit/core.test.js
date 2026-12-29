@@ -9,14 +9,17 @@ import {
   calcInterestRaw,
   calculateSchedule,
   csvEscape,
+  evaluateNumericExpression,
   formatCsvNumber,
   formatDate,
   formatDateForInput,
   formatEuro,
+  formatLegalRatesParam,
   isValidDateComponents,
   kapitalisatieDateFromQuery,
   parseDateDdMmYyyy,
   parseFiniteNumber,
+  parseLegalRatesParam,
   parseShareEntries,
   resultsToCsv,
   round2,
@@ -24,6 +27,13 @@ import {
   validateCalculationInput,
   buildShareUrl,
 } from "../../src/core.js";
+import {
+  LEGAL_RATES,
+  LEGAL_RATE_REFERENCES,
+  LEGAL_RATE_SOURCE,
+  legalRateForYear,
+  resolveLegalRates,
+} from "../../src/legal-rates.js";
 
 function event(date, { debt = "0", payment = "0", rate = "" } = {}) {
   return { date, debt, payment, rate };
@@ -107,6 +117,63 @@ test("strict number parsing rejects invalid, infinite, partial, and silently tru
   assert.equal(parseFiniteNumber("1e9999"), null);
   assert.equal(parseFiniteNumber(NaN), null);
   assert.equal(parseFiniteNumber(Infinity), null);
+});
+
+test("number fields accept safe simple arithmetic expressions; invalid forms stay rejected", () => {
+  assert.equal(evaluateNumericExpression("120+60"), 180);
+  assert.equal(parseFiniteNumber("120+60"), 180);
+  assert.equal(parseFiniteNumber("120 + 60*2"), 240);
+  assert.equal(parseFiniteNumber("(120+60)/3"), 60);
+  assert.equal(parseFiniteNumber("-100+20"), -80);
+  assert.equal(parseFiniteNumber("1e3+2"), 1002);
+  assert.equal(parseFiniteNumber("120,5+0,5"), 121);
+  assert.equal(parseFiniteNumber("+5"), 5);
+  assert.equal(parseFiniteNumber("--5"), 5);
+  assert.equal(evaluateNumericExpression("-0"), 0);
+  assert.equal(Object.is(evaluateNumericExpression("-0"), -0), false);
+
+  for (const invalid of ["1/0", "1+", "2**3", "abc", "(1+2", "1+2)", "1/", "*2", "1e9999+1", "(1+2)(3)", "1 2", "1..2"]) {
+    assert.equal(evaluateNumericExpression(invalid), null, invalid);
+  }
+  for (const invalid of ["1+", "2**3", "1/0", "1 2"]) {
+    assert.equal(parseFiniteNumber(invalid), null, invalid);
+  }
+  assert.equal(evaluateNumericExpression(`${"(".repeat(40)}1${")".repeat(40)}`), null);
+  assert.equal(evaluateNumericExpression(`${"1+".repeat(300)}1`), null);
+  assert.equal(evaluateNumericExpression(120), null);
+});
+
+test("arithmetic expressions work in initial and event fields and canonicalize in share URLs", () => {
+  const outcome = schedule([event("22/05/2017", { debt: "120+60", payment: "-100-20", rate: "1+1" })], {
+    initialDebt: "3000+0",
+    initialRate: "1+1",
+  });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.errors));
+  const row = outcome.results.at(-1);
+  assert.equal(row.schuld, 180);
+  assert.equal(row.afbetaling, -120);
+  assert.equal(row.rate, 2);
+  assert.equal(row.interest, 60);
+
+  const share = new URL(
+    buildShareUrl(
+      {
+        initialDebt: "3000+0",
+        initialRate: "1+1",
+        initialDate: "22/05/2016",
+        entries: [event("22/05/2017", { debt: "120+60", payment: "-100-20", rate: "1+1" })],
+      },
+      "https://example.test/toerekening",
+    ),
+  );
+  assert.equal(share.searchParams.get("d"), "3000");
+  assert.equal(share.searchParams.get("r"), "2");
+  assert.equal(share.searchParams.get("e"), "22/05/2017,180,-120,2");
+
+  const invalid = schedule([event("22/05/2017", { debt: "1+" })]);
+  assert.equal(invalid.ok, false);
+  assert.ok(invalid.errors.some((error) => error.field === "entries[0].debt"));
+  assert.ok(invalid.errors.some((error) => /eenvoudige som/.test(error.message)));
 });
 
 test("rounding preserves per-period cents and normalizes -0", () => {
@@ -230,19 +297,284 @@ test("chronological processing calculates days against preceding event, includin
   assert.equal(outcome.results[1].interest, round2((3000 * 2 * 31) / 100 / 365));
 });
 
-test("out-of-order, duplicate, invalid, and before-start event dates are rejected, not silently reordered", () => {
+test("out-of-order, invalid, and before-start event dates are rejected, not silently reordered", () => {
   const ordered = schedule([event("22/05/2018"), event("22/05/2017")]);
   assert.equal(ordered.ok, false);
   assert.ok(ordered.errors.some((error) => error.field.endsWith(".date")));
-  assert.equal(schedule([event("22/05/2018"), event("22/05/2018")]).ok, false);
   assert.equal(schedule([event("22/05/2015")]).ok, false);
   assert.equal(schedule([event("31/02/2017")]).ok, false);
+});
+
+test("same-day events are valid in row order with 0 days for the second action and order-dependent rows", () => {
+  const debtThenPayment = schedule([
+    event("22/05/2017", { debt: "120" }),
+    event("22/05/2017", { payment: "-60" }),
+  ]);
+  const paymentThenDebt = schedule([
+    event("22/05/2017", { payment: "-60" }),
+    event("22/05/2017", { debt: "120" }),
+  ]);
+
+  for (const outcome of [debtThenPayment, paymentThenDebt]) {
+    assert.equal(outcome.ok, true, JSON.stringify(outcome.errors));
+    assert.equal(outcome.results.length, 3);
+    assert.equal(outcome.results[2].days, 0);
+    assert.equal(outcome.results[2].interest, 0);
+  }
+
+  // Same-day actions are an original-repo extension, not DaproWeb parity; row order is significant.
+  assert.equal(debtThenPayment.results[1].schuld, 120);
+  assert.equal(debtThenPayment.results[1].afbetaling, 0);
+  assert.equal(debtThenPayment.results[1].saldo, 3180);
+  assert.equal(paymentThenDebt.results[1].schuld, 0);
+  assert.equal(paymentThenDebt.results[1].afbetaling, -60);
+  assert.equal(paymentThenDebt.results[1].saldo, 3000);
+  assert.notDeepEqual(debtThenPayment.results, paymentThenDebt.results);
+  assert.equal(debtThenPayment.results[2].saldo, 3120);
+  assert.equal(paymentThenDebt.results[2].saldo, 3120);
+
+  const multipleOnSameDay = schedule([
+    event("22/05/2016", { payment: "-50" }),
+    event("22/05/2016", { debt: "50" }),
+    event("22/05/2016", { payment: "-50" }),
+  ]);
+  assert.equal(multipleOnSameDay.ok, true, JSON.stringify(multipleOnSameDay.errors));
+  assert.equal(multipleOnSameDay.results.length, 4);
 });
 
 test("inherited rates follow strictly chronological order", () => {
   const outcome = schedule([event("22/05/2017", { rate: "5" }), event("22/05/2018"), event("22/05/2019", { rate: "0" }), event("22/05/2020")]);
   assert.equal(outcome.ok, true, JSON.stringify(outcome.errors));
   assert.deepEqual(outcome.results.slice(1).map((row) => row.rate), [5, 5, 0, 0]);
+});
+
+// ---------- Statutory / legal interest ----------
+
+function legalSchedule(entries = [], extra = {}) {
+  return calculateSchedule({
+    initialDebt: "3000",
+    initialRate: "",
+    initialDate: "01/12/2022",
+    kapitalisatie: false,
+    kapitalisatieDate: "",
+    entries,
+    legalInterest: true,
+    legalRates: { ...LEGAL_RATES },
+    ...extra,
+  });
+}
+
+test("statutory rate table covers verified civil annual rates 2016-2026 with source metadata", () => {
+  assert.deepEqual(
+    Object.keys(LEGAL_RATES).map(Number),
+    [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026],
+  );
+  assert.equal(LEGAL_RATES[2016], 2.25);
+  assert.equal(LEGAL_RATES[2017], 2);
+  assert.equal(LEGAL_RATES[2018], 2);
+  assert.equal(LEGAL_RATES[2019], 2);
+  assert.equal(LEGAL_RATES[2020], 1.75);
+  assert.equal(LEGAL_RATES[2021], 1.75);
+  assert.equal(LEGAL_RATES[2022], 1.5);
+  assert.equal(LEGAL_RATES[2023], 5.25);
+  assert.equal(LEGAL_RATES[2024], 5.75);
+  assert.equal(LEGAL_RATES[2025], 4.5);
+  assert.equal(LEGAL_RATES[2026], 4.5);
+
+  assert.equal(legalRateForYear(2020), 1.75);
+  assert.equal(legalRateForYear(2015), null);
+  assert.equal(legalRateForYear(2027), null);
+  assert.equal(legalRateForYear("toString"), null);
+  assert.equal(legalRateForYear(2027, { 2027: 4 }), 4);
+  assert.equal(legalRateForYear(2024, { 2024: 0 }), 0);
+  assert.equal(legalRateForYear(2024, { 2024: "0" }), 0);
+  assert.equal(legalRateForYear(2024, { 2024: "abc" }), null);
+  assert.deepEqual(resolveLegalRates([2016, 2027]), { 2016: 2.25 });
+  assert.deepEqual(resolveLegalRates([2016, 2027], { 2027: "3.5" }), { 2016: 2.25, 2027: 3.5 });
+
+  assert.match(LEGAL_RATE_SOURCE.url, /^https:\/\//);
+  assert.match(LEGAL_RATE_SOURCE.lastChecked, /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(LEGAL_RATE_SOURCE.disclaimer, /geen juridisch/);
+  for (let year = 2016; year <= 2026; year += 1) {
+    assert.equal(Object.hasOwn(LEGAL_RATES, String(year)), true);
+    assert.ok(LEGAL_RATE_REFERENCES[year], String(year));
+  }
+});
+
+test("legal mode splits at 1 January rate change: boundary row displays new rate but accrues the old period rate", () => {
+  const outcome = legalSchedule([event("01/02/2023")]);
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.errors));
+  assert.deepEqual(outcome.results.map((row) => row.kind), ["initial", "legal-boundary", "payment"]);
+
+  const [initial, boundary, payment] = outcome.results;
+  assert.equal(initial.rate, 1.5);
+  assert.equal(boundary.date, "01/01/2023");
+  assert.equal(boundary.days, 31);
+  assert.equal(boundary.rate, 5.25);
+  assert.equal(boundary.interest, 3.82); // old 1.5% period rate; new 5.25% would be 13.38
+  assert.equal(boundary.toerekening, 3.82);
+  assert.equal(boundary.saldo, 3003.82);
+  assert.equal(payment.date, "01/02/2023");
+  assert.equal(payment.days, 31);
+  assert.equal(payment.rate, 5.25);
+  assert.equal(payment.interest, 13.38);
+  assert.equal(payment.saldo, 3017.2);
+});
+
+test("legal mode validates year range and requires every needed year without falling back to defaults", () => {
+  const missingKnown = legalSchedule([], { initialDate: "01/01/2015", legalRates: { 2015: "" } });
+  assert.equal(missingKnown.ok, false);
+  assert.ok(missingKnown.errors.some((error) => error.field === "legalRates[2015]"));
+
+  const missingFuture = legalSchedule([], { initialDate: "01/01/2027", legalRates: {} });
+  assert.equal(missingFuture.ok, false);
+  assert.ok(
+    missingFuture.errors.some(
+      (error) => error.field === "legalRates[2027]" && /Geen wettelijke rentevoet voor jaar 2027/.test(error.message),
+    ),
+  );
+
+  const missingSpan = legalSchedule([event("01/02/2023")], { legalRates: { 2022: 1.5 } });
+  assert.ok(missingSpan.errors.some((error) => error.field === "legalRates[2023]"));
+
+  const negative = legalSchedule([], { initialDate: "01/01/2024", legalRates: { 2024: "-1" } });
+  assert.ok(negative.errors.some((error) => error.field === "legalRates[2024]"));
+
+  const invalid = legalSchedule([], { initialDate: "01/01/2024", legalRates: { 2024: "abc" } });
+  assert.ok(invalid.errors.some((error) => error.field === "legalRates[2024]"));
+  assert.ok(invalid.errors.some((error) => /eenvoudige som/.test(error.message)));
+
+  const zero = legalSchedule([event("01/01/2025")], {
+    initialDate: "01/01/2024",
+    legalRates: { 2024: 0, 2025: 0 },
+  });
+  assert.equal(zero.ok, true, JSON.stringify(zero.errors));
+  assert.equal(zero.results.at(-1).interest, 0);
+
+  const oldYear = legalSchedule([], { initialDate: "01/01/1899", legalRates: { 1899: 2 } });
+  assert.ok(oldYear.errors.some((error) => error.field === "initialDate"));
+
+  const futureEvent = legalSchedule([event("01/01/2101")], {
+    initialDate: "01/01/2100",
+    legalRates: { 2100: 2, 2101: 2 },
+  });
+  assert.ok(futureEvent.errors.some((error) => error.field === "entries[0].date"));
+
+  const invalidSharedTable = legalSchedule([], { legalRatesInvalid: true });
+  assert.equal(invalidSharedTable.ok, false);
+  assert.ok(invalidSharedTable.errors.some((error) => error.field === "wr"));
+
+  const noInitialRate = legalSchedule([event("01/02/2023")], { initialRate: "" });
+  assert.equal(noInitialRate.ok, true, JSON.stringify(noInitialRate.errors));
+
+  // Disabled/ignored rate fields do not affect legal mode.
+  const ignoredRates = legalSchedule([event("01/02/2023", { rate: "abc" })], { initialRate: "abc" });
+  assert.equal(ignoredRates.ok, true, JSON.stringify(ignoredRates.errors));
+  assert.equal(ignoredRates.results.at(-1).rate, 5.25);
+});
+
+test("legal mode uses 366-day denominator in leap years and splits equal-rate year-length changes", () => {
+  const leap = legalSchedule([event("01/01/2021")], { initialDate: "01/01/2020" });
+  assert.equal(leap.ok, true, JSON.stringify(leap.errors));
+  assert.deepEqual(leap.results.map((row) => row.kind), ["initial", "legal-boundary", "payment"]);
+  const boundary = leap.results[1];
+  assert.equal(boundary.days, 366);
+  assert.equal(boundary.rate, 1.75);
+  assert.equal(boundary.interest, 52.5); // 3000 * 1.75% * 366 / (100 * 366)
+  assert.equal(boundary.saldo, 3052.5);
+  assert.equal(leap.results[2].days, 0);
+
+  // Custom-rate leap handling remains the verified DaproWeb 366 days / 365 denominator branch.
+  const custom = schedule([event("01/01/2017", { rate: "2" })], { initialDate: "01/01/2016" });
+  assert.equal(custom.results.at(-1).days, 366);
+  assert.equal(custom.results.at(-1).interest, 60.16);
+
+  // Equal rate and equal year length across 2025 -> 2026: no noisy 1 January boundary row.
+  const noLine = legalSchedule([event("01/01/2026")], { initialDate: "01/01/2025" });
+  assert.equal(noLine.ok, true, JSON.stringify(noLine.errors));
+  assert.deepEqual(noLine.results.map((row) => row.kind), ["initial", "payment"]);
+  assert.equal(noLine.results[1].days, 365);
+  assert.equal(noLine.results[1].interest, 135);
+});
+
+test("legal boundary sorts before same-day payments; payment is applied after boundary interest", () => {
+  const outcome = legalSchedule([event("01/01/2023", { payment: "-100" })], { initialDate: "01/12/2022" });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.errors));
+  assert.deepEqual(outcome.results.map((row) => row.kind), ["initial", "legal-boundary", "payment"]);
+  const boundary = outcome.results[1];
+  const payment = outcome.results[2];
+  assert.equal(boundary.interest, 3.82);
+  assert.equal(payment.days, 0);
+  assert.equal(payment.interest, 0);
+  assert.equal(payment.toerekening, -96.18);
+  assert.equal(payment.saldo, 2903.82);
+});
+
+test("legal mode composes with kapitalisatie using the same rate plan, boundaries, and leap denominator", () => {
+  const outcome = legalSchedule([event("01/01/2021"), event("01/01/2022")], {
+    initialDate: "01/01/2020",
+    kapitalisatie: true,
+    kapitalisatieDate: "01/07/2020",
+  });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.errors));
+  assert.deepEqual(outcome.results.map((row) => row.date), [
+    "01/01/2020",
+    "01/07/2020",
+    "01/01/2021",
+    "01/01/2021",
+    "01/01/2022",
+    "01/01/2022",
+  ]);
+  assert.deepEqual(outcome.results.map((row) => row.kind), [
+    "initial",
+    "kapitalisatie",
+    "legal-boundary",
+    "payment",
+    "legal-boundary",
+    "payment",
+  ]);
+
+  const midCompoundingBoundary = outcome.results[1];
+  assert.equal(midCompoundingBoundary.days, 182);
+  assert.equal(midCompoundingBoundary.interest, 26.11);
+  assert.equal(midCompoundingBoundary.saldo, 3026.11);
+
+  const leapBoundary = outcome.results[2];
+  assert.equal(leapBoundary.days, 184);
+  assert.equal(leapBoundary.rate, 1.75);
+  assert.equal(leapBoundary.interest, 26.39);
+  assert.equal(leapBoundary.toerekening, 52.5);
+  assert.equal(leapBoundary.saldo, 3052.5);
+
+  const nextBoundary = outcome.results[4];
+  assert.equal(nextBoundary.date, "01/01/2022");
+  assert.equal(nextBoundary.days, 365);
+  assert.equal(nextBoundary.rate, 1.5); // display rate new year
+  assert.equal(nextBoundary.interest, 52.96); // accrued at 2021 rate 1.75% on principal + compound interest
+  assert.equal(nextBoundary.toerekening, 105.46);
+  assert.equal(nextBoundary.saldo, 3105.46);
+  assert.equal(outcome.results.at(-1).saldo, 3105.46);
+});
+
+test("output rows expose display kind; CSV headers stay unchanged and include boundary rows", () => {
+  const outcome = legalSchedule([event("01/02/2023")]);
+  assert.equal(outcome.results[0].kind, "initial");
+  assert.equal(outcome.results[1].kind, "legal-boundary");
+  assert.equal(outcome.results[2].kind, "payment");
+
+  const csv = resultsToCsv(outcome.results);
+  assert.ok(csv.startsWith("\ufeff"));
+  const lines = csv.replace(/^\ufeff/, "").trimEnd().split("\n");
+  assert.equal(lines[0], CSV_HEADERS.join(";"));
+  assert.equal(lines.length, 4);
+  assert.ok(lines[2].startsWith("01/01/2023;31;"));
+  assert.equal(csv.includes("legal-boundary"), false);
+
+  const kap = schedule([event("22/05/2017", { rate: "2" })], {
+    kapitalisatie: true,
+    kapitalisatieDate: "22/07/2016",
+  });
+  assert.ok(kap.results.some((row) => row.kind === "kapitalisatie"));
 });
 
 // ---------- Verified DaproWeb outputs ----------
@@ -534,6 +866,128 @@ test("share `e` format uses date,debt,payment,rate separated by comma and pipe; 
   );
   assert.equal(parseShareEntries("").length, 0);
   assert.equal(parseShareEntries("|").length, 0);
+});
+
+test("share URL serializes w and effective wr rates, canonicalizes expressions, and includes legal boundary results on round trip", () => {
+  const url = buildShareUrl(
+    {
+      initialDebt: "3000+0",
+      initialRate: "",
+      initialDate: "01/12/2022",
+      legalInterest: true,
+      legalRates: { 2022: 1.5, 2023: "5+0.25" },
+      entries: [{ date: "01/02/2023", debt: "120+60", payment: "-10", rate: "" }],
+    },
+    "https://example.test/toerekening",
+  );
+  const parsed = new URL(url);
+  assert.equal(parsed.searchParams.get("w"), "1");
+  assert.equal(parsed.searchParams.get("wr"), "2022:1.5|2023:5.25");
+  assert.equal(parsed.searchParams.get("d"), "3000");
+  assert.equal(parsed.searchParams.get("r"), "");
+  assert.equal(parsed.searchParams.get("s"), "01/12/2022");
+  assert.equal(parsed.searchParams.get("e"), "01/02/2023,180,-10,");
+
+  const roundTrip = calculateSchedule({
+    initialDebt: parsed.searchParams.get("d"),
+    initialRate: parsed.searchParams.get("r"),
+    initialDate: parsed.searchParams.get("s"),
+    entries: parseShareEntries(parsed.searchParams.get("e")),
+    legalInterest: parsed.searchParams.get("w") === "1",
+    legalRates: parseLegalRatesParam(parsed.searchParams.get("wr")).rates,
+  });
+  assert.equal(roundTrip.ok, true, JSON.stringify(roundTrip.errors));
+  assert.deepEqual(roundTrip.results.map((row) => row.kind), ["initial", "legal-boundary", "payment"]);
+  assert.equal(roundTrip.results[1].rate, 5.25);
+  assert.equal(roundTrip.results[1].interest, 3.82);
+  assert.equal(roundTrip.results.at(-1).hoofdsom, 3180);
+  assert.equal(roundTrip.results.at(-1).toerekening, 7.2);
+  assert.equal(roundTrip.results.at(-1).saldo, 3187.2);
+
+  const plain = new URL(
+    buildShareUrl(
+      { initialDebt: "3000", initialRate: "2", initialDate: "22/05/2016", entries: [] },
+      "https://example.test/toerekening",
+    ),
+  );
+  assert.equal(plain.searchParams.has("w"), false);
+  assert.equal(plain.searchParams.has("wr"), false);
+
+  const onlyNeededYears = new URL(
+    buildShareUrl(
+      {
+        initialDebt: "3000",
+        initialRate: "2",
+        initialDate: "01/01/2022",
+        legalInterest: true,
+        legalRates: { 2022: 1.5, 2023: 99 },
+        entries: [],
+      },
+      "https://example.test/toerekening",
+    ),
+  );
+  assert.equal(onlyNeededYears.searchParams.get("w"), "1");
+  assert.equal(onlyNeededYears.searchParams.get("wr"), "2022:1.5");
+  assert.equal(onlyNeededYears.searchParams.get("r"), "2");
+
+  const invalidInitialRate = new URL(
+    buildShareUrl(
+      {
+        initialDebt: "3000",
+        initialRate: "abc",
+        initialDate: "01/01/2022",
+        legalInterest: true,
+        legalRates: { 2022: 1.5 },
+        entries: [],
+      },
+      "https://example.test/toerekening",
+    ),
+  );
+  assert.equal(invalidInitialRate.searchParams.get("r"), "");
+
+  const fromRawEntries = new URL(
+    buildShareUrl(
+      {
+        initialDebt: "3000",
+        initialRate: "",
+        initialDate: "01/12/2022",
+        legalInterest: true,
+        legalRates: { 2022: 1.5, 2023: 5.25 },
+        e: [{ date: "01/02/2023", debt: "0", payment: "0", rate: "" }],
+      },
+      "https://example.test/toerekening",
+    ),
+  );
+  assert.equal(fromRawEntries.searchParams.get("wr"), "2022:1.5|2023:5.25");
+});
+
+test("wr parameter parser is strict: point decimals, 4-digit years, no duplicates/expressions/negative values", () => {
+  assert.deepEqual(parseLegalRatesParam("2022:1.5|2023:5.25"), {
+    ok: true,
+    rates: { 2022: 1.5, 2023: 5.25 },
+  });
+  assert.deepEqual(parseLegalRatesParam("2024:0"), { ok: true, rates: { 2024: 0 } });
+  for (const invalid of [
+    "",
+    "|",
+    "2022:",
+    "2022",
+    "22:1.5",
+    "2022:1,5",
+    "2022:1+1",
+    "2022:-1",
+    "2022:abc",
+    "2022:1|2022:2",
+    "2022:1|",
+    "1899:2",
+    "2101:2",
+    "2022:Infinity",
+    "2022:NaN",
+  ]) {
+    assert.equal(parseLegalRatesParam(invalid).ok, false, invalid);
+  }
+  assert.equal(formatLegalRatesParam({ 2023: "5+0.25", 2022: 1.5 }, ["2022", "2023"]), "2022:1.5|2023:5.25");
+  assert.equal(formatLegalRatesParam({ 2022: 1.5 }, ["2022", "2023"]), "2022:1.5");
 });
 
 // ---------- CSV ----------

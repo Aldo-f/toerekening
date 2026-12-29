@@ -3,19 +3,33 @@ import {
   SHARE_QUERY_KEYS,
   buildShareUrl,
   calculateSchedule,
+  evaluateNumericExpression,
   formatCsvNumber,
+  formatDateComponents,
   formatEuro,
   kapitalisatieDateFromQuery,
+  parseDateDdMmYyyy,
+  parseDateIso,
+  parseLegalRatesParam,
   parseShareEntries,
   resultsToCsv,
   round2,
+  toIsoDate,
 } from "./core.js";
+import { LEGAL_RATE_SOURCE, legalRateForYear } from "./legal-rates.js";
 
 let debounceTimer = null;
 let isCalculating = false;
 let chartInstance = null;
 let lastResults = [];
 let calculationVersion = 0;
+let legalRateOverrides = new Map();
+let legalRatesExactFromUrl = false;
+let legalRatesParamInvalid = false;
+let renderedLegalYearsKey = null;
+
+const PLAIN_NUMBER_DOT_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const PLAIN_NUMBER_COMMA_RE = /^[+-]?(?:\d+(?:,\d*)?|,\d+)$/;
 
 function byId(id) {
   return document.getElementById(id);
@@ -23,6 +37,216 @@ function byId(id) {
 
 function safeString(value) {
   return value === null || value === undefined ? "" : String(value);
+}
+
+function setDateInput(input, ddmmjjjj) {
+  if (!input) return;
+  const raw = safeString(ddmmjjjj);
+  const parsed = parseDateDdMmYyyy(raw);
+  if (parsed) {
+    input.value = toIsoDate(parsed);
+    input.dataset.rawDate = "";
+  } else {
+    input.value = "";
+    input.dataset.rawDate = raw;
+  }
+}
+
+function readDateInput(input) {
+  if (!input) return "";
+  const iso = parseDateIso(input.value);
+  if (iso) return formatDateComponents(iso);
+  return input.dataset.rawDate ?? "";
+}
+
+function clearRawDateOnManualEdit(input) {
+  if (input) input.dataset.rawDate = "";
+}
+
+function createPreviewElement() {
+  const preview = document.createElement("span");
+  preview.className = "number-preview text-xs text-gray-500 hidden";
+  preview.setAttribute("aria-live", "off");
+  return preview;
+}
+
+function updateNumberPreview(input) {
+  if (!input) return;
+  const preview = input.nextElementSibling;
+  if (!preview || !preview.classList?.contains("number-preview")) return;
+  const raw = safeString(input.value).trim();
+  if (raw === "" || PLAIN_NUMBER_DOT_RE.test(raw) || PLAIN_NUMBER_COMMA_RE.test(raw)) {
+    preview.textContent = "";
+    preview.classList.add("hidden");
+    return;
+  }
+  const value = evaluateNumericExpression(raw);
+  if (value === null) {
+    preview.textContent = "";
+    preview.classList.add("hidden");
+    return;
+  }
+  preview.textContent = `= ${formatCsvNumber(value)}`;
+  preview.classList.remove("hidden");
+}
+
+function isLegalModeOn() {
+  return Boolean(byId("legalInterest")?.checked);
+}
+
+function toggleRateDisabledVisual(input, disabled) {
+  if (!input) return;
+  input.disabled = disabled;
+  input.classList.toggle("bg-gray-100", disabled);
+  input.classList.toggle("opacity-50", disabled);
+  input.classList.toggle("cursor-not-allowed", disabled);
+}
+
+function applySingleRateInputState(input) {
+  if (!input) return;
+  toggleRateDisabledVisual(input, isLegalModeOn());
+}
+
+function syncRateInputStates() {
+  const disabled = isLegalModeOn();
+  toggleRateDisabledVisual(byId("initialRate"), disabled);
+  document.querySelectorAll(".rate-input").forEach((input) => toggleRateDisabledVisual(input, disabled));
+}
+
+function getNeededLegalYears() {
+  const startComponents = parseDateDdMmYyyy(readDateInput(byId("initialDate")));
+  if (!startComponents || startComponents.year < 1900 || startComponents.year > 2100) return [];
+  const startYear = startComponents.year;
+  let endYear = startYear;
+  const rows = document.querySelectorAll("#entries .payment-row");
+  rows.forEach((row) => {
+    const components = parseDateDdMmYyyy(readDateInput(row.querySelector(".date-input")));
+    if (components && components.year >= 1900 && components.year <= 2100) {
+      endYear = Math.max(endYear, components.year);
+    }
+  });
+  const years = [];
+  for (let year = startYear; year <= endYear; year += 1) years.push(year);
+  return years;
+}
+
+function getLegalRateInputValue(year) {
+  const key = String(year);
+  if (legalRateOverrides.has(key)) return legalRateOverrides.get(key);
+  if (legalRatesExactFromUrl) return "";
+  const defaultRate = legalRateForYear(year);
+  return defaultRate === null ? "" : String(defaultRate);
+}
+
+function renderLegalRatesEditor(force = false) {
+  const rowsContainer = byId("legalRatesRows");
+  const emptyMessage = byId("legalRatesEmpty");
+  if (!rowsContainer) return;
+  const years = isLegalModeOn() ? getNeededLegalYears() : [];
+  const key = years.join(",");
+  if (!force && key === renderedLegalYearsKey) return;
+  renderedLegalYearsKey = key;
+  rowsContainer.replaceChildren();
+
+  if (years.length === 0) {
+    if (emptyMessage) {
+      emptyMessage.textContent = isLegalModeOn()
+        ? "Vul een geldige startdatum in (jaar 1900–2100) om de wettelijke rentevoeten per jaar te tonen."
+        : "";
+      emptyMessage.classList.toggle("hidden", !isLegalModeOn());
+    }
+    return;
+  }
+  if (emptyMessage) {
+    emptyMessage.textContent = "";
+    emptyMessage.classList.add("hidden");
+  }
+
+  for (const year of years) {
+    const field = document.createElement("div");
+    field.className = "flex flex-col gap-1";
+
+    const label = document.createElement("label");
+    label.className = "text-xs font-medium text-gray-600";
+    label.textContent = String(year);
+    label.htmlFor = `legalRate-${year}`;
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.id = `legalRate-${year}`;
+    input.className =
+      "legal-rate-input w-full px-2 py-1 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500";
+    input.inputMode = "decimal";
+    input.autocomplete = "off";
+    input.value = getLegalRateInputValue(year);
+    input.dataset.year = String(year);
+    input.setAttribute("aria-label", `Wettelijke rentevoet ${year} (%)`);
+    input.setAttribute("aria-invalid", "false");
+    input.setAttribute("aria-describedby", "formErrors");
+
+    input.addEventListener("input", () => {
+      legalRateOverrides.set(String(year), input.value);
+      legalRatesParamInvalid = false;
+      updateNumberPreview(input);
+      triggerCalculate();
+    });
+
+    const preview = createPreviewElement();
+    field.append(label, input, preview);
+    rowsContainer.append(field);
+    updateNumberPreview(input);
+  }
+}
+
+function resetLegalState(clearEditor = true) {
+  const checkbox = byId("legalInterest");
+  if (checkbox) checkbox.checked = false;
+  legalRateOverrides = new Map();
+  legalRatesExactFromUrl = false;
+  legalRatesParamInvalid = false;
+  renderedLegalYearsKey = null;
+  if (clearEditor) {
+    byId("legalRatesRows")?.replaceChildren();
+    const emptyMessage = byId("legalRatesEmpty");
+    if (emptyMessage) {
+      emptyMessage.textContent = "";
+      emptyMessage.classList.add("hidden");
+    }
+  }
+}
+
+function syncLegalInterestUi() {
+  const on = isLegalModeOn();
+  syncRateInputStates();
+  const container = byId("legalRatesContainer");
+  if (container) container.classList.toggle("hidden", !on);
+  const legend = byId("legalBoundaryLegend");
+  if (legend) legend.classList.toggle("hidden", !on);
+  const sourceLink = byId("legalRateSourceLink");
+  if (sourceLink) {
+    sourceLink.href = LEGAL_RATE_SOURCE.url;
+    sourceLink.textContent = LEGAL_RATE_SOURCE.label;
+  }
+  const lastChecked = byId("legalRateLastChecked");
+  if (lastChecked) {
+    const [year, month, day] = LEGAL_RATE_SOURCE.lastChecked.split("-");
+    lastChecked.textContent = `${day}/${month}/${year}`;
+  }
+  if (on) renderLegalRatesEditor(false);
+}
+
+function syncLegalRatesEditor(force = false) {
+  if (isLegalModeOn()) renderLegalRatesEditor(force);
+}
+
+function readLegalRatesTable() {
+  const rates = {};
+  if (!isLegalModeOn()) return rates;
+  document.querySelectorAll("#legalRatesRows .legal-rate-input").forEach((input) => {
+    const year = input.dataset.year;
+    if (year) rates[year] = input.value;
+  });
+  return rates;
 }
 
 function clearPendingCalculate() {
@@ -70,8 +294,16 @@ function fieldElementFor(error) {
     initialDate: "initialDate",
     kapitalisatieDate: "kapitalisatieDate",
     kapitalisatie: "kapitalisatie",
+    legalInterest: "legalInterest",
   };
   if (simpleFields[field]) return byId(simpleFields[field]);
+  if (field === "wr" || field === "legalRates") return byId("legalRatesContainer");
+
+  const legalRateMatch = /^legalRates\[(\d{4})\]$/.exec(field);
+  if (legalRateMatch) {
+    const input = byId("legalRatesRows")?.querySelector(`.legal-rate-input[data-year="${legalRateMatch[1]}"]`);
+    return input || byId("legalRatesContainer");
+  }
 
   const match = /^entries\[(\d+)\]\.(\w+)$/.exec(field);
   if (!match) return null;
@@ -179,7 +411,11 @@ function renderResults(results) {
 
   for (const result of results || []) {
     const row = document.createElement("tr");
-    row.className = "hover:bg-gray-50 transition table-row-animate";
+    const isLegalBoundary = result.kind === "legal-boundary";
+    row.className = isLegalBoundary
+      ? "hover:bg-amber-100 transition table-row-animate bg-amber-50 legal-boundary-row"
+      : "hover:bg-gray-50 transition table-row-animate";
+    if (isLegalBoundary) row.title = `Wettelijke rentevoet vanaf ${result.date}`;
 
     appendTextCell(row, result.date, "px-2 py-2 text-xs text-gray-900", "th");
     appendTextCell(row, result.days, "px-2 py-2 text-xs text-gray-600 text-right");
@@ -307,9 +543,10 @@ function clearShareUrlToBase() {
 function makeEntryInput(className, type, label, placeholder, value) {
   const input = document.createElement("input");
   input.type = type;
-  input.className = `${className} col-span-1 px-2 py-1 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500`;
-  input.placeholder = placeholder;
-  input.value = safeString(value);
+  input.className = `${className} col-span-1 w-full min-w-0 px-2 py-1 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500`;
+  if (type !== "date") input.placeholder = placeholder;
+  if (type === "date") setDateInput(input, value);
+  else input.value = safeString(value);
   input.setAttribute("aria-label", label);
   input.setAttribute("aria-invalid", "false");
   input.setAttribute("aria-describedby", "formErrors");
@@ -340,10 +577,10 @@ function addEntry(date = "", debt = "", payment = "", rate = "") {
   if (!entries) return null;
 
   const row = document.createElement("div");
-  row.className = "payment-row grid grid-cols-5 gap-2 items-center";
+  row.className = "payment-row grid grid-cols-5 gap-2 items-start";
 
   const rowNumber = entries.querySelectorAll(".payment-row").length + 1;
-  const dateInput = makeEntryInput("date-input", "text", `Datum rij ${rowNumber}`, "dd/mm/yyyy", date);
+  const dateInput = makeEntryInput("date-input", "date", `Datum rij ${rowNumber}`, "", date);
   const debtInput = makeEntryInput("debt-input number-input", "text", `Schuld rij ${rowNumber}`, "Schuld", debt);
   const paymentInput = makeEntryInput(
     "payment-input number-input",
@@ -355,6 +592,21 @@ function addEntry(date = "", debt = "", payment = "", rate = "") {
   const rateInput = makeEntryInput("rate-input number-input", "text", `Rentevoet rij ${rowNumber} (%)`, "%", rate);
   rateInput.placeholder = "% leeg = vorige";
 
+  const debtWrapper = document.createElement("div");
+  debtWrapper.className = "number-field flex flex-col gap-1 min-w-0";
+  const debtPreview = createPreviewElement();
+  debtWrapper.append(debtInput, debtPreview);
+
+  const paymentWrapper = document.createElement("div");
+  paymentWrapper.className = "number-field flex flex-col gap-1 min-w-0";
+  const paymentPreview = createPreviewElement();
+  paymentWrapper.append(paymentInput, paymentPreview);
+
+  const rateWrapper = document.createElement("div");
+  rateWrapper.className = "number-field flex flex-col gap-1 min-w-0";
+  const ratePreview = createPreviewElement();
+  rateWrapper.append(rateInput, ratePreview);
+
   const removeButton = document.createElement("button");
   removeButton.type = "button";
   removeButton.className = "px-2 py-1 bg-red-100 text-red-600 rounded hover:bg-red-200 transition text-sm";
@@ -362,10 +614,26 @@ function addEntry(date = "", debt = "", payment = "", rate = "") {
   removeButton.setAttribute("aria-label", `Verwijder betaling ${rowNumber}`);
   removeButton.title = `Verwijder betaling ${rowNumber}`;
 
-  row.append(dateInput, debtInput, paymentInput, rateInput, removeButton);
+  row.append(dateInput, debtWrapper, paymentWrapper, rateWrapper, removeButton);
 
   for (const input of [dateInput, debtInput, paymentInput, rateInput]) {
-    input.addEventListener("input", triggerCalculate);
+    input.addEventListener("input", () => {
+      if (input === dateInput) clearRawDateOnManualEdit(input);
+      updateNumberPreview(input);
+      triggerCalculate();
+    });
+    input.addEventListener("change", () => {
+      if (input === dateInput) clearRawDateOnManualEdit(input);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      const rows = [...document.querySelectorAll("#entries .payment-row")];
+      if (rows[rows.length - 1] !== row) return;
+      const enabledInputs = [...row.querySelectorAll("input")].filter((element) => !element.disabled);
+      if (enabledInputs[enabledInputs.length - 1] !== input) return;
+      event.preventDefault();
+      addPaymentRow();
+    });
   }
   removeButton.addEventListener("click", () => {
     row.remove();
@@ -375,6 +643,29 @@ function addEntry(date = "", debt = "", payment = "", rate = "") {
 
   entries.append(row);
   renumberEntryRows();
+  applySingleRateInputState(rateInput);
+  updateNumberPreview(debtInput);
+  updateNumberPreview(paymentInput);
+  updateNumberPreview(rateInput);
+  return row;
+}
+
+function nextDefaultRate() {
+  if (isLegalModeOn()) return "";
+  const rateInputs = [...document.querySelectorAll("#entries .rate-input")];
+  for (let index = rateInputs.length - 1; index >= 0; index -= 1) {
+    const value = safeString(rateInputs[index].value);
+    if (value.trim() !== "") return value;
+  }
+  const initialRate = safeString(byId("initialRate")?.value);
+  return initialRate.trim() === "" ? "" : initialRate;
+}
+
+function addPaymentRow() {
+  const row = addEntry("", "", "", nextDefaultRate());
+  row?.querySelector(".date-input")?.focus();
+  row?.scrollIntoView?.({ block: "nearest" });
+  triggerCalculate();
   return row;
 }
 
@@ -384,7 +675,7 @@ function getEntries() {
   rows.forEach((row, index) => {
     row.dataset.originalIndex = String(index);
     result.push({
-      date: row.querySelector(".date-input")?.value || "",
+      date: readDateInput(row.querySelector(".date-input")),
       debt: row.querySelector(".debt-input")?.value || "",
       payment: row.querySelector(".payment-input")?.value || "",
       rate: row.querySelector(".rate-input")?.value || "",
@@ -396,13 +687,17 @@ function getEntries() {
 
 function readForm() {
   const kapitalisatie = Boolean(byId("kapitalisatie")?.checked);
+  const legalInterest = Boolean(byId("legalInterest")?.checked);
   return {
     initialDebt: byId("initialDebt")?.value || "",
     initialRate: byId("initialRate")?.value || "",
-    initialDate: byId("initialDate")?.value || "",
+    initialDate: readDateInput(byId("initialDate")),
     kapitalisatie,
-    kapitalisatieDate: kapitalisatie ? byId("kapitalisatieDate")?.value || "" : "",
+    kapitalisatieDate: kapitalisatie ? readDateInput(byId("kapitalisatieDate")) : "",
     entries: getEntries(),
+    legalInterest,
+    legalRates: legalInterest ? readLegalRatesTable() : {},
+    legalRatesInvalid: legalInterest && legalRatesParamInvalid,
   };
 }
 
@@ -413,6 +708,8 @@ function calculate() {
 
   try {
     clearErrors();
+    syncLegalRatesEditor(false);
+    const legalMode = isLegalModeOn();
     const outcome = calculateSchedule(readForm());
 
     if (version !== calculationVersion) return false;
@@ -428,8 +725,12 @@ function calculate() {
     renderResults(lastResults);
     const chartRendered = renderChart(lastResults);
     updateShareUrl();
-    if (chartRendered) setStatus(`Berekening bijgewerkt. ${lastResults.length} regels.`);
-    else setStatus(`Berekening bijgewerkt in tabel. Grafiek niet weergegeven. ${lastResults.length} regels.`);
+    const legalSuffix = legalMode ? " (wettelijke rentevoet)" : "";
+    if (chartRendered) {
+      setStatus(`Berekening bijgewerkt${legalSuffix}. ${lastResults.length} regels.`);
+    } else {
+      setStatus(`Berekening bijgewerkt in tabel. Grafiek niet weergegeven${legalSuffix}. ${lastResults.length} regels.`);
+    }
     return true;
   } catch (error) {
     if (version === calculationVersion) {
@@ -454,6 +755,7 @@ function triggerCalculate() {
   showLoading();
   clearOutput();
   clearErrors();
+  syncLegalRatesEditor(false);
   setStatus("Berekening wordt bijgewerkt...");
 
   debounceTimer = setTimeout(() => {
@@ -478,26 +780,44 @@ function updateShareUrl() {
 }
 
 function loadFromUrl(params = new URLSearchParams(window.location.search)) {
+  resetLegalState(true);
+  const legalOn = params.get("w") === "1";
+  const legalCheckbox = byId("legalInterest");
+  if (legalCheckbox) legalCheckbox.checked = legalOn;
+
+  if (legalOn && params.has("wr")) {
+    const parsed = parseLegalRatesParam(params.get("wr") || "");
+    legalRatesExactFromUrl = true;
+    if (parsed.ok) {
+      legalRateOverrides = new Map(Object.entries(parsed.rates).map(([year, rate]) => [year, String(rate)]));
+    } else {
+      legalRatesParamInvalid = true;
+    }
+  }
+
   if (params.has("d")) byId("initialDebt").value = params.get("d") || "";
   if (params.has("r")) byId("initialRate").value = params.get("r") || "";
-  if (params.has("s")) byId("initialDate").value = params.get("s") || "";
+  if (params.has("s")) setDateInput(byId("initialDate"), params.get("s") || "");
 
   if (params.has("k")) {
     let kValue = params.get("k") || "";
     kValue = kapitalisatieDateFromQuery(kValue);
     byId("kapitalisatie").checked = true;
-    byId("kapitalisatieDate").value = kValue;
+    setDateInput(byId("kapitalisatieDate"), kValue);
     byId("kapitalisatieDateContainer").classList.remove("hidden");
   }
 
+  const entries = byId("entries");
+  entries?.replaceChildren();
   if (params.has("e")) {
-    const entries = byId("entries");
-    entries.replaceChildren();
     for (const entry of parseShareEntries(params.get("e") || "")) {
       addEntry(entry.date, entry.debt, entry.payment, entry.rate);
     }
   }
 
+  syncLegalInterestUi();
+  updateNumberPreview(byId("initialDebt"));
+  updateNumberPreview(byId("initialRate"));
   calculate();
 }
 
@@ -544,13 +864,17 @@ function resetForm() {
   calculationVersion += 1;
   isCalculating = false;
 
+  resetLegalState(true);
   byId("initialDebt").value = "3000";
   byId("initialRate").value = "2";
-  byId("initialDate").value = "22/05/2016";
+  setDateInput(byId("initialDate"), "22/05/2016");
   byId("kapitalisatie").checked = false;
-  byId("kapitalisatieDate").value = "";
+  setDateInput(byId("kapitalisatieDate"), "");
   byId("kapitalisatieDateContainer").classList.add("hidden");
   byId("entries").replaceChildren();
+  syncLegalInterestUi();
+  updateNumberPreview(byId("initialDebt"));
+  updateNumberPreview(byId("initialRate"));
 
   clearOutput();
   clearErrors();
@@ -568,10 +892,14 @@ function resetForm() {
 }
 
 function loadDefaultExample() {
+  resetLegalState(true);
   byId("initialDebt").value = "3000";
   byId("initialRate").value = "2";
-  byId("initialDate").value = "22/05/2016";
+  setDateInput(byId("initialDate"), "22/05/2016");
   byId("entries").replaceChildren();
+  syncLegalInterestUi();
+  updateNumberPreview(byId("initialDebt"));
+  updateNumberPreview(byId("initialRate"));
 
   const exampleEntries = [
     ["22/05/2018", "0", "0", "2"],
@@ -609,20 +937,47 @@ function formatDateCompatibility(value) {
 document.addEventListener("DOMContentLoaded", () => {
   const params = new URLSearchParams(window.location.search);
 
+  for (const id of ["initialDebt", "initialRate"]) {
+    const input = byId(id);
+    if (!input) continue;
+    const preview = createPreviewElement();
+    input.parentNode?.append(preview);
+    input.addEventListener("input", () => {
+      updateNumberPreview(input);
+      triggerCalculate();
+    });
+    updateNumberPreview(input);
+  }
+
   byId("addPayment")?.addEventListener("click", () => {
-    addEntry();
-    triggerCalculate();
+    addPaymentRow();
   });
   byId("resetForm")?.addEventListener("click", resetForm);
   byId("copyUrl")?.addEventListener("click", () => void copyUrl());
   byId("exportCsv")?.addEventListener("click", exportCsv);
   byId("kapitalisatie")?.addEventListener("change", toggleKapitalisatieDate);
-  byId("kapitalisatieDate")?.addEventListener("change", triggerCalculate);
-  byId("kapitalisatieDate")?.addEventListener("input", triggerCalculate);
-  byId("initialDebt")?.addEventListener("input", triggerCalculate);
-  byId("initialRate")?.addEventListener("input", triggerCalculate);
-  byId("initialDate")?.addEventListener("input", triggerCalculate);
+  byId("kapitalisatieDate")?.addEventListener("change", () => {
+    clearRawDateOnManualEdit(byId("kapitalisatieDate"));
+    triggerCalculate();
+  });
+  byId("kapitalisatieDate")?.addEventListener("input", () => {
+    clearRawDateOnManualEdit(byId("kapitalisatieDate"));
+    triggerCalculate();
+  });
+  byId("initialDate")?.addEventListener("change", () => {
+    clearRawDateOnManualEdit(byId("initialDate"));
+  });
+  byId("initialDate")?.addEventListener("input", () => {
+    clearRawDateOnManualEdit(byId("initialDate"));
+    triggerCalculate();
+  });
+  byId("legalInterest")?.addEventListener("change", () => {
+    syncLegalInterestUi();
+    syncLegalRatesEditor(false);
+    triggerCalculate();
+  });
 
+  syncLegalInterestUi();
   if (sharedUrlPresent(params)) loadFromUrl(params);
   else loadDefaultExample();
 });

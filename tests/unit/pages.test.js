@@ -17,6 +17,7 @@ test("GitHub Pages preparation includes every runtime asset in `_site`; workflow
     "src/app.js",
     "src/app.css",
     "src/core.js",
+    "src/legal-rates.js",
     "vendor/chart.umd.js",
     "vendor/tailwind.css",
   ]) {
@@ -60,7 +61,7 @@ test("generated local Tailwind CSS has no external runtime imports/URLs; build i
 });
 
 test("no runtime HTML/JS source uses unsafe HTML insertion", async () => {
-  for (const file of ["index.html", "src/app.js", "src/core.js"]) {
+  for (const file of ["index.html", "src/app.js", "src/core.js", "src/legal-rates.js"]) {
     const source = await readFile(resolve(repositoryRoot, file), "utf8");
     for (const unsafeSink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
       assert.equal(source.includes(unsafeSink), false, `${file}: ${unsafeSink}`);
@@ -69,7 +70,7 @@ test("no runtime HTML/JS source uses unsafe HTML insertion", async () => {
 });
 
 test("local server resolves only runtime assets and rejects dot-segments and repository internals", () => {
-  for (const allowed of ["/", "/index.html", "/src/app.js", "/src/core.js", "/vendor/chart.umd.js", "/vendor/tailwind.css"]) {
+  for (const allowed of ["/", "/index.html", "/src/app.js", "/src/core.js", "/src/legal-rates.js", "/vendor/chart.umd.js", "/vendor/tailwind.css"]) {
     const resolved = resolveRuntimePath(allowed);
     assert.ok(resolved, allowed);
     assert.ok(resolved.startsWith(repositoryRoot), allowed);
